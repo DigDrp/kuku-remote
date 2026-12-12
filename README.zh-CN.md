@@ -1,5 +1,9 @@
 # KuKu 远程 (`kuku-remote`) — 六端开源低延迟远控与免 SSH 远程终端
 
+> **Windows 画面缩放优化 · 非官方分支** · [查看实测数据与复测方法](./tools/windows-scaling/README.md) · [上游项目](https://github.com/kukuvm/kuku-remote)
+>
+> 本分支优化了 Windows 被控端的像素转换与缩放。下方的安装包和发布徽章均来自上游，未包含本分支的改动。
+
 [![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
 [![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
