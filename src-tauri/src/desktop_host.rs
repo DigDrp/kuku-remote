@@ -1067,6 +1067,80 @@ pub struct LocalClipboardBundle {
     pub text: String,
     pub files: Vec<LocalClipboardFileEntry>,
     pub seq: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub age_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ClipboardSeqTimestampState {
+    initialized: bool,
+    last_observed_seq: u64,
+    updated_at_ms: u64,
+}
+
+static CLIPBOARD_SEQ_TS_STATE: std::sync::OnceLock<std::sync::Mutex<ClipboardSeqTimestampState>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn now_clipboard_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn clipboard_age_ms(updated_at_ms: u64) -> Option<u64> {
+    (updated_at_ms > 0).then(|| now_clipboard_epoch_ms().saturating_sub(updated_at_ms))
+}
+
+/// Observes the OS clipboard sequence counter without reading clipboard payload data.
+/// The first boot observation seeds `last_observed_seq` with `updated_at_ms = 0` so pre-existing
+/// stale clipboard contents are never misreported as freshly copied at process startup.
+pub(crate) fn observe_clipboard_seq(seq: u64) -> u64 {
+    if seq == 0 {
+        return 0;
+    }
+    let store = CLIPBOARD_SEQ_TS_STATE
+        .get_or_init(|| std::sync::Mutex::new(ClipboardSeqTimestampState::default()));
+    let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.initialized {
+        g.initialized = true;
+        g.last_observed_seq = seq;
+        g.updated_at_ms = 0;
+        return 0;
+    }
+    if seq != g.last_observed_seq {
+        g.last_observed_seq = seq;
+        g.updated_at_ms = now_clipboard_epoch_ms();
+    }
+    g.updated_at_ms
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn stamp_clipboard_write_seq(seq: u64, updated_at_ms: u64) {
+    if seq == 0 {
+        return;
+    }
+    let store = CLIPBOARD_SEQ_TS_STATE
+        .get_or_init(|| std::sync::Mutex::new(ClipboardSeqTimestampState::default()));
+    let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
+    g.initialized = true;
+    g.last_observed_seq = seq;
+    g.updated_at_ms = if updated_at_ms > 0 {
+        updated_at_ms
+    } else {
+        now_clipboard_epoch_ms()
+    };
+}
+
+/// Lightweight metadata-only clipboard sequence poll (`NSPasteboard.changeCount` on macOS,
+/// `GetClipboardSequenceNumber()` on Windows) invoked at startup and periodically in background.
+pub fn tick_clipboard_timestamp_watcher() {
+    let seq = platform::poll_clipboard_seq_probe();
+    if seq != 0 {
+        let _ = observe_clipboard_seq(seq);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1142,6 +1216,7 @@ struct TestClipboardSlot {
     text: String,
     files: Vec<LocalClipboardFileEntry>,
     seq: u64,
+    updated_at_ms: u64,
     forced_err: Option<String>,
 }
 
@@ -1154,6 +1229,7 @@ fn test_clipboard_store() -> &'static std::sync::Mutex<TestClipboardSlot> {
             text: String::new(),
             files: Vec::new(),
             seq: 0,
+            updated_at_ms: 0,
             forced_err: None,
         })
     })
@@ -1181,6 +1257,8 @@ pub(crate) fn test_clipboard_set(text: &str) -> Result<(), String> {
     g.text = text.to_owned();
     g.files.clear();
     g.seq = g.seq.saturating_add(1).max(1);
+    g.updated_at_ms = now_clipboard_epoch_ms();
+    stamp_clipboard_write_seq(g.seq, g.updated_at_ms);
     Ok(())
 }
 
@@ -1192,12 +1270,16 @@ pub(crate) fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String
     if let Some(ref err) = g.forced_err {
         return Err(err.clone());
     }
+    let updated_at_ms = g.updated_at_ms;
+    let age_ms = clipboard_age_ms(updated_at_ms);
     if !g.files.is_empty() {
         Ok(LocalClipboardBundle {
             kind: "files".into(),
             text: String::new(),
             files: g.files.clone(),
             seq: g.seq,
+            updated_at_ms,
+            age_ms,
         })
     } else if !g.text.is_empty() {
         Ok(LocalClipboardBundle {
@@ -1205,6 +1287,8 @@ pub(crate) fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String
             text: g.text.clone(),
             files: Vec::new(),
             seq: g.seq,
+            updated_at_ms,
+            age_ms,
         })
     } else {
         Ok(LocalClipboardBundle {
@@ -1212,6 +1296,8 @@ pub(crate) fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String
             text: String::new(),
             files: Vec::new(),
             seq: g.seq,
+            updated_at_ms,
+            age_ms,
         })
     }
 }
@@ -1231,6 +1317,8 @@ pub(crate) fn test_clipboard_set_files(paths: &[String]) -> Result<u64, String> 
     g.files = entries;
     g.text.clear();
     g.seq = g.seq.saturating_add(1).max(1);
+    g.updated_at_ms = now_clipboard_epoch_ms();
+    stamp_clipboard_write_seq(g.seq, g.updated_at_ms);
     Ok(g.seq)
 }
 
@@ -1284,6 +1372,20 @@ pub use platform::{
     latest_captured_rgba_arc, mark_system_desktop_worker_mode, query_active_input_desktop_name,
     recycle_rgba_arc, register_frame_notify, restore_auto_virtual_display_if_active,
 };
+
+/// Returns `true` when `monitor` is a session virtual display created or adopted by KuKu Remote
+/// (rather than a pre-existing permanent third-party virtual display on Windows that KuKu did not
+/// create and must not detach).
+pub fn is_managed_virtual_monitor(monitor: &DesktopMonitorInfo) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::is_managed_virtual_monitor(monitor)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        monitor.is_virtual
+    }
+}
 
 /// Enables cross-integrity (`Medium-IL explorer.exe` -> `High-IL requireAdministrator`) native file
 /// drag-and-drop on a Win32 `HWND` via `ChangeWindowMessageFilterEx` + `DragAcceptFiles` +
@@ -1716,5 +1818,29 @@ mod tests {
         let right_px_off = (10 * 80 + 60) * 4;
         assert_eq!(&canvas[left_px_off..left_px_off + 4], &[220, 20, 30, 255]);
         assert_eq!(&canvas[right_px_off..right_px_off + 4], &[10, 80, 240, 255]);
+    }
+
+    #[test]
+    fn clipboard_seq_timestamp_tracker_distinguishes_boot_seed_from_fresh_copy() {
+        let store = CLIPBOARD_SEQ_TS_STATE
+            .get_or_init(|| std::sync::Mutex::new(ClipboardSeqTimestampState::default()));
+        {
+            let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
+            *g = ClipboardSeqTimestampState::default();
+        }
+        // First boot observation of pre-existing OS sequence counter must seed `updated_at_ms = 0`
+        assert_eq!(observe_clipboard_seq(100), 0);
+        assert_eq!(observe_clipboard_seq(100), 0);
+        assert_eq!(clipboard_age_ms(0), None);
+
+        // Advancing sequence counter records a non-zero epoch timestamp and finite `age_ms`
+        let ts = observe_clipboard_seq(101);
+        assert!(ts > 1_700_000_000_000, "expected valid epoch ms, got {ts}");
+        let age = clipboard_age_ms(ts).expect("fresh timestamp must produce age_ms");
+        assert!(age < 5_000, "freshly observed copy age should be < 5s, got {age}");
+
+        // Explicit write stamp preserves exact timestamp
+        stamp_clipboard_write_seq(202, ts - 12_000);
+        assert_eq!(observe_clipboard_seq(202), ts - 12_000);
     }
 }

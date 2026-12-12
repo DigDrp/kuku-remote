@@ -117,7 +117,9 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
             tauri::async_runtime::spawn(async move {
                 crate::ensure_main_window_async(h.clone(), true, base_dir, false).await;
                 if let Some(sec) = sec_owned {
-                    let _ = h.emit("navigate-main-section", sec);
+                    let _ = h.emit("navigate-main-section", sec.as_str());
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    let _ = h.emit("navigate-main-section", sec.as_str());
                 }
             });
         }
@@ -248,10 +250,7 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     show_main_window(app_handle, None);
                 }
                 "tray_settings" => {
-                    let h = app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = crate::spawn_settings_window(&h, "设置与安全");
-                    });
+                    show_main_window(app_handle, Some("settings-security"));
                 }
                 "tray_disconnect" => {
                     if let Some(st) = app_handle.try_state::<crate::RemoteAppState>() {

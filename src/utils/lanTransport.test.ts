@@ -44,11 +44,14 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
     assert.equal(isLanEndpointAddr("ws://mac-mini.local:17582"), true);
     assert.equal(isLanEndpointAddr("[fe80::1%en0]:17582"), true);
     assert.equal(isLanEndpointAddr("[::ffff:192.168.31.6]:17582"), true);
-    assert.equal(isLanEndpointAddr("ws://[fd12:3456::1]:17582"), true);
 
     assert.equal(isLanEndpointAddr("udp://114.240.10.20:54321"), false);
     assert.equal(isLanEndpointAddr("udp://[2408:8220:4a11:2233::88]:17582"), false);
     assert.equal(isLanEndpointAddr("100.64.12.9:17582"), false);
+    assert.equal(isLanEndpointAddr("198.18.0.2:17582"), false);
+    assert.equal(isLanEndpointAddr("198.19.12.34:17582"), false);
+    assert.equal(isLanEndpointAddr("172.19.0.1:17582"), false);
+    assert.equal(isLanEndpointAddr("ws://[fd12:3456::1]:17582"), false);
     assert.equal(isLanEndpointAddr("[fd7a:115c:a1e0::12]:17582"), false);
     assert.equal(isLanEndpointAddr("wss://relay.kukuvm.com/v1/relay/sess"), false);
     assert.equal(isLanEndpointAddr("ws://192.168.1.50:17690/v1/self-relay?room=abc"), false);
@@ -173,6 +176,55 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
         peer_addr: "192.168.1.9:51234",
       }),
       { tier: "relay", tone: "relay", label: "hosts.badgeRelayShort" }
+    );
+  });
+
+  await it("honors authoritative host.is_lan === false over private/TUN/ULA addresses to prevent false LAN Direct badges", () => {
+    const wanAddrsWithFalseIsLan = [
+      "10.120.12.34:17582",
+      "172.19.0.1:17582",
+      "[fd12:3456::1]:17582",
+      "[2409:8949::1]:17582",
+    ];
+    for (const addr of wanAddrsWithFalseIsLan) {
+      const host = {
+        host_name: "Remote-Win",
+        addr,
+        transport_kind: "direct_p2p" as const,
+        is_lan: false,
+      };
+      assert.equal(isHostOnLan(host), false, `expected isHostOnLan === false for ${addr}`);
+      assert.equal(isHostDirectWanP2p(host), true);
+      assert.equal(resolveHostTransportTier(host), "p2p");
+      const badge = resolveStageTransportBadge(mockT, host, false);
+      assert.equal(badge.tone, "p2p");
+      assert.equal(badge.label, "stage.badgeP2pDirect");
+    }
+
+    const verifiedLanHost = {
+      host_name: "LAN-PC",
+      addr: "192.168.1.20:17582",
+      transport_kind: "direct_p2p" as const,
+      is_lan: true,
+    };
+    assert.equal(isHostOnLan(verifiedLanHost), true);
+    assert.equal(resolveHostTransportTier(verifiedLanHost), "lan");
+    const lanBadge = resolveStageTransportBadge(mockT, verifiedLanHost, false);
+    assert.equal(lanBadge.tone, "lan");
+    assert.equal(lanBadge.label, "stage.badgeLanDirect");
+
+    // Fallback when `is_lan` is undefined: RFC1918 LAN stays true, TUN `172.19.0.0/16` & arbitrary ULA `fd00::/8` stay false
+    assert.equal(
+      isHostOnLan({ addr: "192.168.1.20:17582", transport_kind: "direct_p2p" }),
+      true
+    );
+    assert.equal(
+      isHostOnLan({ addr: "172.19.0.1:17582", transport_kind: "direct_p2p" }),
+      false
+    );
+    assert.equal(
+      isHostOnLan({ addr: "[fd12:3456::1]:17582", transport_kind: "direct_p2p" }),
+      false
     );
   });
 });

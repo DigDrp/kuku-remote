@@ -693,6 +693,7 @@ pub async fn confirm_qr_login_from_mobile(
                     wan_addrs: Vec::new(),
                     requires_pin: false,
                     targets: Vec::new(),
+                    ext: kuku_proto::KrpExtBag::new(),
                 };
                 let _ = cli.register_mesh_device_http(&tok, &reg).await;
                 match cli.refresh_policy(&tok, &info.desktop_device_id).await {

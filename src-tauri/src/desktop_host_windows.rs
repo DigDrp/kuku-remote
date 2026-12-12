@@ -795,8 +795,6 @@ static WIN_RGBA_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> =
 static WIN_FRAME_NOTIFY: std::sync::OnceLock<
     std::sync::RwLock<Option<std::sync::Weak<tokio::sync::Notify>>>,
 > = std::sync::OnceLock::new();
-static WIN_CAPTURE_TIER_LOGGED: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0); // 1=DXGI, 2=WGC, 3=GDI
 
 const WIN_RGBA_POOL_CAP: usize = 8;
 
@@ -845,8 +843,9 @@ pub(super) fn on_cursor_capture_changed(enabled: bool) {
     wake_all_win_vblank_workers(true);
 }
 
-fn log_win_capture_tier_once(tier: u8, detail: &str) {
-    if WIN_CAPTURE_TIER_LOGGED.swap(tier, Ordering::Relaxed) != tier {
+fn log_win_capture_tier_once(last_logged_tier: &mut u8, tier: u8, detail: &str) {
+    if *last_logged_tier != tier {
+        *last_logged_tier = tier;
         kuku_proto::record_diag(kuku_proto::DiagLevel::Info, "video.capture", detail);
     }
 }
@@ -1845,6 +1844,7 @@ impl WinDxgiDuplicator {
         want_cursor: bool,
         wait_ms: u32,
         force_seed: bool,
+        last_logged_tier: &mut u8,
     ) -> (DxgiCaptureOutcome, DxgiLossReason, u16) {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
@@ -2086,10 +2086,11 @@ impl WinDxgiDuplicator {
                     }
                     self.emitted_initial = true;
                     log_win_capture_tier_once(
+                        last_logged_tier,
                         1,
                         &format!(
-                            "windows vblank capture active tier=DXGI src={}x{} out={out_w}x{out_h} fmt={fmt_raw} sw_cursor={cursor_baked_in_tex}",
-                            self.staging_w, self.staging_h
+                            "windows vblank capture active tier=DXGI monitor={} src={}x{} out={out_w}x{out_h} fmt={fmt_raw} sw_cursor={cursor_baked_in_tex}",
+                            monitor.id, self.staging_w, self.staging_h
                         ),
                     );
                     let tenths =
@@ -2182,7 +2183,7 @@ impl WinWgcCapturer {
             D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
             ID3D11Device, ID3D11DeviceContext,
         };
-        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
         use windows::Win32::Graphics::Gdi::HMONITOR;
         use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
         use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -2212,6 +2213,17 @@ impl WinWgcCapturer {
             let device = device_opt?;
             let context = context_opt?;
             let dxgi_dev: IDXGIDevice = device.cast().ok()?;
+            if let Ok(dxgi_adapter) = dxgi_dev.GetAdapter()
+                && let Ok(adapter1) = dxgi_adapter.cast::<IDXGIAdapter1>()
+                && let Ok(desc) = adapter1.GetDesc1()
+                && ((desc.Flags & 2) != 0
+                    || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c))
+            {
+                // Skip WGC on pure software WARP (`Microsoft Basic Render Driver`) on GPU-less
+                // Windows Servers so virtual displays use <2ms system-RAM GDI `BitBlt` directly
+                // instead of CPU WARP DWM composition competing with CPU H.264 encoding.
+                return None;
+            }
             let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev).ok()?;
             let d3d_winrt_dev: IDirect3DDevice = inspectable.cast().ok()?;
 
@@ -2285,7 +2297,7 @@ impl WinWgcCapturer {
             && self.origin_y == monitor.origin_y
     }
 
-    fn capture_rgba(&mut self, want_cursor: bool) -> WgcCaptureResult {
+    fn capture_rgba(&mut self, want_cursor: bool, last_logged_tier: &mut u8) -> WgcCaptureResult {
         use windows::core::Interface;
         use windows::Graphics::DirectX::DirectXPixelFormat;
         use windows::Win32::Graphics::Direct3D11::{
@@ -2421,10 +2433,11 @@ impl WinWgcCapturer {
                 self.last_hash = hash;
                 self.has_hash = true;
                 log_win_capture_tier_once(
+                    last_logged_tier,
                     2,
                     &format!(
-                        "windows capture active tier=WGC src_pool={}x{} out={out_w}x{out_h} cursor_api={}",
-                        self.pool_w, self.pool_h, self.cursor_capture_supported
+                        "windows capture active tier=WGC monitor={} src_pool={}x{} out={out_w}x{out_h} cursor_api={}",
+                        self.monitor_id, self.pool_w, self.pool_h, self.cursor_capture_supported
                     ),
                 );
                 WgcCaptureResult::Outcome(DxgiCaptureOutcome::Frame(out_w, out_h, rgba))
@@ -2805,11 +2818,176 @@ pub fn monitor_topology_epoch() -> u64 {
     WIN_TOPOLOGY_EPOCH.load(Ordering::Acquire)
 }
 
+static LAST_CLONE_EXTEND_ATTEMPT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAST_CLONE_EXTEND_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAST_CLONE_SCAN_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAST_CLONE_SCAN_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Detects when Windows on a headless / GPU-less server collapses `Microsoft Basic Display Adapter`
+/// (or a primary display) and an attached `IddCx` virtual display into **Duplicate/Clone** topology
+/// (`EnumDisplayMonitors` sees only 1 `HMONITOR`), and automatically switches the topology to
+/// **Extend** (`SDC_TOPOLOGY_EXTEND`) with strict rate-limiting so `WM_DISPLAYCHANGE` never loops.
+fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) -> bool {
+    if cfg!(test) || list.len() != 1 {
+        return false;
+    }
+    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_APPLY: u32 = 0x0000_0080;
+    const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
+
+    let now_ms = win_monotonic_ms().max(1);
+    let cur_epoch = WIN_TOPOLOGY_EPOCH.load(Ordering::Acquire);
+    let prev_attempt_ms = LAST_CLONE_EXTEND_ATTEMPT_MS.load(Ordering::Acquire);
+    let prev_attempt_ep = LAST_CLONE_EXTEND_EPOCH.load(Ordering::Acquire);
+    let min_attempt_cooldown_ms = if cur_epoch != prev_attempt_ep {
+        5_000
+    } else {
+        30_000
+    };
+    if prev_attempt_ms > 0 && now_ms.saturating_sub(prev_attempt_ms) < min_attempt_cooldown_ms {
+        return false;
+    }
+    let prev_scan_ms = LAST_CLONE_SCAN_MS.load(Ordering::Acquire);
+    let prev_scan_ep = LAST_CLONE_SCAN_EPOCH.load(Ordering::Acquire);
+    if prev_scan_ms > 0
+        && cur_epoch == prev_scan_ep
+        && now_ms.saturating_sub(prev_scan_ms) < 30_000
+    {
+        return false;
+    }
+    LAST_CLONE_SCAN_MS.store(now_ms, Ordering::Release);
+    LAST_CLONE_SCAN_EPOCH.store(cur_epoch, Ordering::Release);
+
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    let mut attached_count = 0usize;
+    let mut any_attached_virtual = false;
+    let mut any_present_virtual = list.iter().any(|m| m.is_virtual);
+    unsafe {
+        for idx in 0..32u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+                continue;
+            }
+            let end = dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceName.len());
+            let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+            if dev_name.is_empty() {
+                continue;
+            }
+            let s_end = dd
+                .DeviceString
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceString.len());
+            let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+            let is_virt = is_win_output_virtual(&dev_name)
+                || (!dev_str.contains("basic display")
+                    && !dev_str.contains("basic render")
+                    && is_indirect_or_virtual_adapter_name(&dev_str));
+            any_present_virtual |= is_virt;
+            if (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0 {
+                attached_count += 1;
+                any_attached_virtual |= is_virt;
+            }
+        }
+    }
+
+    let gdi_cloned_virtual = attached_count >= 2 && any_attached_virtual;
+    let mut ccd_shared_source_virtual = false;
+    if !gdi_cloned_virtual && any_present_virtual {
+        unsafe {
+            let mut num_paths = 0u32;
+            let mut num_modes = 0u32;
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+                == 0
+                && num_paths >= 2
+            {
+                let mut paths = vec![WinCcdPathInfo::default(); num_paths as usize];
+                let mut modes = vec![WinCcdModeInfo::default(); num_modes as usize];
+                if QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut num_paths,
+                    paths.as_mut_ptr().cast(),
+                    &mut num_modes,
+                    modes.as_mut_ptr().cast(),
+                    ptr::null_mut(),
+                ) == 0
+                {
+                    paths.truncate(num_paths as usize);
+                    let mut seen_source_ids = std::collections::HashSet::with_capacity(paths.len());
+                    let shares_source_id = paths
+                        .iter()
+                        .any(|p| !seen_source_ids.insert(p.source_info.id));
+                    if shares_source_id {
+                        ccd_shared_source_virtual = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !gdi_cloned_virtual && !ccd_shared_source_virtual {
+        return false;
+    }
+
+    if LAST_CLONE_EXTEND_ATTEMPT_MS
+        .compare_exchange(prev_attempt_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    LAST_CLONE_EXTEND_EPOCH.store(cur_epoch, Ordering::Release);
+
+    let rc = unsafe {
+        let primary_rc = SetDisplayConfig(
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES,
+        );
+        if primary_rc != 0 {
+            SetDisplayConfig(0, ptr::null(), 0, ptr::null(), SDC_APPLY | SDC_TOPOLOGY_EXTEND)
+        } else {
+            primary_rc
+        }
+    };
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "video.virtual_display",
+        "auto-switched cloned virtual display topology to extend",
+    );
+    let _ = rc;
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let post_ep = WIN_TOPOLOGY_EPOCH.load(Ordering::Acquire);
+    let post_ms = win_monotonic_ms().max(1);
+    LAST_CLONE_EXTEND_EPOCH.store(post_ep, Ordering::Release);
+    LAST_CLONE_SCAN_EPOCH.store(post_ep, Ordering::Release);
+    LAST_CLONE_SCAN_MS.store(post_ms, Ordering::Release);
+    true
+}
+
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     enter_per_monitor_dpi_v2_thread();
     ensure_win_display_topology_watcher();
     let cur_epoch = WIN_TOPOLOGY_EPOCH.load(Ordering::Acquire);
-    let cur_vrect = query_virtual_screen_bounds_win32();
+    let mut cur_vrect = query_virtual_screen_bounds_win32();
     let cache = WIN_MONITOR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut prev_real: Option<Vec<DesktopMonitorInfo>> = None;
     let mut prev_sig: u64 = 0;
@@ -2829,6 +3007,10 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         }
     }
     let mut list = enumerate_sorted_monitors_win32();
+    if list.len() == 1 && maybe_uncollapse_cloned_virtual_display_win32(&list) {
+        list = enumerate_sorted_monitors_win32();
+        cur_vrect = query_virtual_screen_bounds_win32();
+    }
     let now_ms = win_monotonic_ms().max(1);
     if !list.is_empty() {
         WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
@@ -2923,7 +3105,7 @@ fn is_win_output_virtual(dev_name: &str) -> bool {
     if WIN_ATTACHED_VIRTUAL_OUTPUTS
         .get()
         .and_then(|lk| lk.lock().ok())
-        .is_some_and(|set| set.contains(dev_name))
+        .is_some_and(|set| set.iter().any(|d| d.eq_ignore_ascii_case(dev_name)))
     {
         return true;
     }
@@ -3665,6 +3847,38 @@ fn spawn_screen_off_virtual_display_takeover_debounced() {
         });
 }
 
+fn is_win_device_kuku_managed_virtual(dev_key: &str) -> bool {
+    if dev_key.is_empty() {
+        return false;
+    }
+    let in_manual = WIN_ATTACHED_VIRTUAL_OUTPUTS
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .is_some_and(|set| set.iter().any(|d| d.eq_ignore_ascii_case(dev_key)));
+    if in_manual {
+        return true;
+    }
+    WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
+        && WIN_AUTO_VIRTUAL_DISPLAY_STATE
+            .get()
+            .and_then(|lk| lk.lock().ok())
+            .is_some_and(|g| {
+                g.0.as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(dev_key))
+            })
+}
+
+/// Returns `true` ONLY when `monitor` is a virtual display that KuKu Remote itself created or
+/// adopted in the active session (`WIN_ATTACHED_VIRTUAL_OUTPUTS` / `WIN_AUTO_VIRTUAL_DISPLAY_STATE`),
+/// excluding pre-existing permanent third-party virtual displays (`IddSampleDriver` / `usbmmidd` / `ParsecVDA`).
+pub fn is_managed_virtual_monitor(monitor: &DesktopMonitorInfo) -> bool {
+    if !monitor.is_virtual || monitor.id == super::ALL_MONITORS_TARGET_ID {
+        return false;
+    }
+    resolve_win_monitor_device(monitor)
+        .is_some_and(|(_, dev_key)| is_win_device_kuku_managed_virtual(&dev_key))
+}
+
 fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
     const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
     const CDS_NORESET: u32 = 0x1000_0000;
@@ -3675,7 +3889,7 @@ fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
     let remaining = if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
         && let Ok(mut g) = lk.lock()
     {
-        g.remove(dev_name);
+        g.retain(|d| !d.eq_ignore_ascii_case(dev_name));
         g.len() as u32
     } else {
         0
@@ -3710,7 +3924,10 @@ fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
         );
         let _ = ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
     }
-    if remaining == 0 {
+    let has_unmanaged_virtual = enumerate_sorted_monitors_win32()
+        .iter()
+        .any(|m| m.is_virtual && !is_managed_virtual_monitor(m));
+    if remaining == 0 && !has_unmanaged_virtual {
         let _ = run_windows_idd_toggle(false);
     }
     reset_win_capture_caches();
@@ -3889,19 +4106,42 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         let mons = enumerate_sorted_monitors_win32();
         let mon = mons
             .iter()
-            .find(|m| m.id == target_id && m.is_virtual)
-            .or_else(|| mons.iter().rev().find(|m| m.is_virtual))
+            .find(|m| m.id == trimmed)
+            .or_else(|| mons.iter().rev().find(|m| is_managed_virtual_monitor(m)))
             .ok_or_else(|| "VIRTUAL_DISPLAY_NOT_FOUND: no virtual display found".to_owned())?;
+        if !is_managed_virtual_monitor(mon) {
+            return Err(
+                "VIRTUAL_DISPLAY_UNMANAGED_PROTECTED: refusing to detach pre-existing third-party virtual display not created by KuKu Remote"
+                    .to_owned(),
+            );
+        }
         let (_, dev_key) = resolve_win_monitor_device(mon).ok_or_else(|| {
             "VIRTUAL_DISPLAY_REMOVE_FAILED: unable to resolve virtual display device".to_owned()
         })?;
         if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
             && let Ok(mut g) = lk.lock()
         {
-            g.remove(&dev_key);
+            g.retain(|d| !d.eq_ignore_ascii_case(&dev_key));
+        }
+        if let Some(st_lock) = WIN_AUTO_VIRTUAL_DISPLAY_STATE.get()
+            && let Ok(mut g) = st_lock.lock()
+            && g.0
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&dev_key))
+        {
+            g.0 = None;
+            g.1 = None;
+            WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.store(false, Ordering::Release);
+            if let Some(dir) = WIN_USER_DATA_DIR.get() {
+                let _ = std::fs::remove_file(dir.join(AUTO_VIRTUAL_DISPLAY_MARKER));
+            }
         }
         vec![dev_key]
     };
+
+    if to_detach.is_empty() {
+        return Ok(());
+    }
 
     let remaining_tracked = WIN_ATTACHED_VIRTUAL_OUTPUTS
         .get()
@@ -3910,27 +4150,22 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         .unwrap_or(0);
 
     if crate::win_vdd::is_mtt_vdd_pipe_reachable() {
-        let desired_remaining = if remove_all {
+        let live_virt_count = enumerate_win_display_adapters_state()
+            .iter()
+            .filter(|(_, att, virt)| *att && *virt)
+            .count() as u32;
+        let desired_remaining = if remove_all && crate::win_vdd::is_kuku_managed_mtt_vdd() {
             0
         } else {
-            let live_virt_count = enumerate_win_display_adapters_state()
-                .iter()
-                .filter(|(_, att, virt)| *att && *virt)
-                .count() as u32;
             remaining_tracked.max(live_virt_count.saturating_sub(to_detach.len() as u32))
         };
-        if (crate::win_vdd::is_kuku_managed_mtt_vdd() || !to_detach.is_empty())
-            && crate::win_vdd::set_mtt_vdd_display_count(desired_remaining)
-        {
+        if crate::win_vdd::set_mtt_vdd_display_count(desired_remaining) {
             std::thread::sleep(std::time::Duration::from_millis(120));
             reset_win_capture_caches();
             return Ok(());
         }
     }
 
-    if to_detach.is_empty() {
-        return Ok(());
-    }
     unsafe {
         for dev in &to_detach {
             let dev_w = wide_z(dev);
@@ -3954,7 +4189,10 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         let _ =
             ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
     }
-    if remaining_tracked == 0 {
+    let has_unmanaged_virtual = enumerate_sorted_monitors_win32()
+        .iter()
+        .any(|m| m.is_virtual && !is_managed_virtual_monitor(m));
+    if remaining_tracked == 0 && !has_unmanaged_virtual {
         let _ = run_windows_idd_toggle(false);
     }
     reset_win_capture_caches();
@@ -4329,6 +4567,46 @@ static WIN_SAVED_DPI_SCALES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, i32>>,
 > = std::sync::OnceLock::new();
 
+fn is_windows_remote_rdp_session() -> bool {
+    const SM_REMOTESESSION: i32 = 0x1000;
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+fn query_windows_monitor_effective_dpi_hi(hmon: *mut c_void) -> Option<bool> {
+    if hmon.is_null() {
+        return None;
+    }
+    type GetDpiForMonitorFn =
+        unsafe extern "system" fn(*mut c_void, i32, *mut u32, *mut u32) -> i32;
+    static GET_DPI_FOR_MONITOR_FN: std::sync::OnceLock<Option<GetDpiForMonitorFn>> =
+        std::sync::OnceLock::new();
+    let func = *GET_DPI_FOR_MONITOR_FN.get_or_init(|| unsafe {
+        let shcore = wide_z("shcore.dll");
+        let mut hmod = GetModuleHandleW(shcore.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(shcore.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"GetDpiForMonitor".as_ptr());
+        if proc.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, GetDpiForMonitorFn>(proc))
+        }
+    });
+    let get_dpi = func?;
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // MDT_EFFECTIVE_DPI = 0
+    if unsafe { get_dpi(hmon, 0, &mut dpi_x, &mut dpi_y) } == 0 && (dpi_x > 0 || dpi_y > 0) {
+        Some(dpi_x > 96 || dpi_y > 96)
+    } else {
+        None
+    }
+}
+
 fn query_windows_monitor_dpi_scale(dev_key: &str) -> Option<WinCcdMonitorDpiInfo> {
     const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
     const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: i32 = 1;
@@ -4391,7 +4669,7 @@ fn query_windows_monitor_dpi_scale(dev_key: &str) -> Option<WinCcdMonitorDpiInfo
                 ..Default::default()
             };
             if DisplayConfigGetDeviceInfo((&mut dpi_get as *mut WinCcdDpiScaleGet).cast()) != 0 {
-                return None;
+                continue;
             }
             let rec_idx = (-dpi_get.min_scale_rel).clamp(0, 11) as usize;
             let cur_idx = ((rec_idx as i32) + dpi_get.cur_scale_rel).clamp(0, 11) as usize;
@@ -4431,19 +4709,23 @@ fn apply_windows_monitor_hidpi_scale(
     height: u32,
     enable_hi_dpi: bool,
     save_for_restore: bool,
-) -> bool {
+) -> Result<bool, String> {
+    if is_windows_remote_rdp_session() {
+        return Err(
+            "HIDPI_UNSUPPORTED_RDP: Windows 远程桌面 (RDP) 会话中系统禁止动态修改 DPI 缩放".into(),
+        );
+    }
     let Some(info) = query_windows_monitor_dpi_scale(dev_key) else {
-        return false;
+        return Err("HIDPI_UNSUPPORTED: 当前显示器驱动不支持动态调节 Windows DPI 缩放".into());
     };
     if info.max_rel <= info.min_rel {
-        return info.cur_percent > 100;
-    }
-    if save_for_restore {
-        let lk = WIN_SAVED_DPI_SCALES
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut g) = lk.lock() {
-            g.entry(dev_key.to_owned()).or_insert(info.cur_rel);
+        let cur_hi = info.cur_percent > 100;
+        if cur_hi == enable_hi_dpi {
+            return Ok(cur_hi);
         }
+        return Err(
+            "HIDPI_MODE_UNAVAILABLE: 当前显示器分辨率过低或驱动无可用 HiDPI 缩放档位".into(),
+        );
     }
     let desired_rel = if enable_hi_dpi {
         let desired_pct: u32 = if width >= 3200 || height >= 1800 {
@@ -4467,12 +4749,25 @@ fn apply_windows_monitor_hidpi_scale(
     } else {
         info.min_rel
     };
-    if desired_rel != info.cur_rel {
-        let _ = set_windows_monitor_dpi_rel(&info, desired_rel);
+    if desired_rel != info.cur_rel && !set_windows_monitor_dpi_rel(&info, desired_rel) {
+        return Err(
+            "HIDPI_MODE_UNAVAILABLE: Windows 系统拒绝修改当前显示器的 DPI 缩放比例".into(),
+        );
     }
-    query_windows_monitor_dpi_scale(dev_key)
+    if save_for_restore {
+        let lk = WIN_SAVED_DPI_SCALES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut g) = lk.lock() {
+            g.entry(dev_key.to_owned()).or_insert(info.cur_rel);
+        }
+    }
+    let hi_now = query_windows_monitor_dpi_scale(dev_key)
         .map(|fresh| fresh.cur_percent > 100)
-        .unwrap_or(enable_hi_dpi)
+        .unwrap_or(false);
+    if hi_now != enable_hi_dpi {
+        return Err("HIDPI_MODE_UNAVAILABLE: Windows 显示器 DPI 缩放状态未生效".into());
+    }
+    Ok(hi_now)
 }
 
 fn restore_windows_monitor_dpi_scale(dev_key: &str) {
@@ -4503,6 +4798,7 @@ fn restore_all_windows_dpi_scales() {
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
 ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
+    enter_per_monitor_dpi_v2_thread();
     if monitor.id == super::ALL_MONITORS_TARGET_ID {
         let vb = super::compute_virtual_desktop_bounds(&list_monitors())
             .unwrap_or_else(|| monitor.clone());
@@ -4539,11 +4835,13 @@ pub fn list_monitor_display_modes(
     };
 
     let dpi_info = query_windows_monitor_dpi_scale(&dev_key);
-    let current_hi_dpi = dpi_info.as_ref().is_some_and(|d| d.cur_percent > 100);
-    let supports_hi_dpi = dpi_info
+    let current_hi_dpi = dpi_info
         .as_ref()
-        .is_some_and(|d| d.max_rel > d.min_rel)
-        || current_hi_dpi;
+        .map(|d| d.cur_percent > 100)
+        .or_else(|| {
+            query_windows_monitor_effective_dpi_hi(monitor.native_id as usize as *mut c_void)
+        })
+        .unwrap_or(false);
 
     let mut cur = (monitor.width, monitor.height);
     unsafe {
@@ -4602,6 +4900,11 @@ pub fn list_monitor_display_modes(
         unique.push(cur);
     }
     unique.sort_by_key(|a| std::cmp::Reverse(a.0 as u64 * a.1 as u64));
+    let has_hd_mode = unique.iter().any(|&(w, h)| w >= 1280 && h >= 720);
+    let supports_hi_dpi = !is_windows_remote_rdp_session()
+        && (dpi_info.as_ref().is_some_and(|d| {
+            d.max_rel > d.min_rel || (has_hd_mode && (cur.0 < 1280 || cur.1 < 720))
+        }) || current_hi_dpi);
     let modes = unique
         .into_iter()
         .take(40)
@@ -4743,6 +5046,57 @@ unsafe fn restore_single_saved_display_mode(saved: &WinSavedDisplayMode) {
     }
 }
 
+fn find_windows_hidpi_promotion_mode(
+    sz_dev: &[u16; 32],
+    cur_pels: (u32, u32),
+) -> Option<(u32, u32)> {
+    let cur_below_hd = cur_pels.0 < 1280 || cur_pels.1 < 720;
+    let mut hd_modes: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        for idx in 0..2048u32 {
+            let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                windows::core::PCWSTR(sz_dev.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut dm,
+            )
+            .as_bool()
+            {
+                break;
+            }
+            if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 1280 && dm.dmPelsHeight >= 720 {
+                let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
+                if pair == cur_pels {
+                    continue;
+                }
+                if !cur_below_hd && (pair.0 < cur_pels.0 || pair.1 < cur_pels.1) {
+                    continue;
+                }
+                if !hd_modes.contains(&pair) {
+                    hd_modes.push(pair);
+                }
+            }
+        }
+    }
+    if hd_modes.contains(&(1920, 1080)) {
+        return Some((1920, 1080));
+    }
+    if let Some(best_le_fhd) = hd_modes
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w <= 1920 && h <= 1080)
+        .max_by_key(|&(w, h)| (w as u64) * (h as u64))
+    {
+        return Some(best_le_fhd);
+    }
+    hd_modes
+        .into_iter()
+        .min_by_key(|&(w, h)| (w as u64) * (h as u64))
+}
+
 pub fn set_monitor_display_resolution(
     monitor: &DesktopMonitorInfo,
     width: u32,
@@ -4756,6 +5110,7 @@ pub fn set_monitor_display_resolution(
     const ENUM_REGISTRY_MODE: u32 = 0xFFFF_FFFE;
     const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
 
+    enter_per_monitor_dpi_v2_thread();
     if monitor.id == super::ALL_MONITORS_TARGET_ID {
         return Err(
             "COMBINED_DESKTOP_FIXED_TOPOLOGY: display resolution cannot be changed on combined All Displays view"
@@ -4815,7 +5170,13 @@ pub fn set_monitor_display_resolution(
                 }
                 reset_win_capture_caches();
                 let hi_now = query_windows_monitor_dpi_scale(&dev_key)
-                    .is_some_and(|d| d.cur_percent > 100);
+                    .map(|d| d.cur_percent > 100)
+                    .or_else(|| {
+                        query_windows_monitor_effective_dpi_hi(
+                            monitor.native_id as usize as *mut c_void,
+                        )
+                    })
+                    .unwrap_or(false);
                 return Ok(kuku_proto::AppliedDisplayResolution {
                     logical: (saved.width, saved.height),
                     pixel: (saved.width, saved.height),
@@ -4831,8 +5192,12 @@ pub fn set_monitor_display_resolution(
             );
         }
         reset_win_capture_caches();
-        let hi_now =
-            query_windows_monitor_dpi_scale(&dev_key).is_some_and(|d| d.cur_percent > 100);
+        let hi_now = query_windows_monitor_dpi_scale(&dev_key)
+            .map(|d| d.cur_percent > 100)
+            .or_else(|| {
+                query_windows_monitor_effective_dpi_hi(monitor.native_id as usize as *mut c_void)
+            })
+            .unwrap_or(false);
         return Ok(kuku_proto::AppliedDisplayResolution {
             logical: (monitor.width, monitor.height),
             pixel: (monitor.width, monitor.height),
@@ -4840,7 +5205,7 @@ pub fn set_monitor_display_resolution(
         });
     }
 
-    // Pure live HiDPI DPI-scale toggle without changing pixel resolution:
+    // Pure live HiDPI DPI-scale toggle (or automatic low-res -> HD promotion when enabling HiDPI):
     let mut cur_pels = (monitor.width.max(800), monitor.height.max(600));
     unsafe {
         let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
@@ -4859,32 +5224,53 @@ pub fn set_monitor_display_resolution(
             cur_pels = (dm.dmPelsWidth, dm.dmPelsHeight);
         }
     }
+    let mut req_w = width;
+    let mut req_h = height;
+    let mut promoted_for_hidpi = false;
     if ((width == 0 || height == 0) || (width == cur_pels.0 && height == cur_pels.1))
         && let Some(explicit_hi) = hi_dpi
     {
-        if persist_os
-            && let Some(lk) = WIN_SAVED_DPI_SCALES.get()
-            && let Ok(mut g) = lk.lock()
-        {
-            g.remove(&dev_key);
+        let needs_hd_promo = explicit_hi
+            && !is_windows_remote_rdp_session()
+            && (cur_pels.0 < 1280
+                || cur_pels.1 < 720
+                || query_windows_monitor_dpi_scale(&dev_key)
+                    .is_some_and(|d| d.max_rel <= d.min_rel));
+        let promo_opt = if needs_hd_promo {
+            find_windows_hidpi_promotion_mode(&sz_dev, cur_pels)
+        } else {
+            None
+        };
+        if let Some((promo_w, promo_h)) = promo_opt {
+            req_w = promo_w;
+            req_h = promo_h;
+            promoted_for_hidpi = true;
+        } else {
+            let hi_now = apply_windows_monitor_hidpi_scale(
+                &dev_key,
+                cur_pels.0,
+                cur_pels.1,
+                explicit_hi,
+                !monitor.is_virtual && !persist_os,
+            )?;
+            if persist_os {
+                if let Some(lk) = WIN_SAVED_DPI_SCALES.get()
+                    && let Ok(mut g) = lk.lock()
+                {
+                    g.remove(&dev_key);
+                }
+                if let Ok(mut guard) = saved_lock.lock() {
+                    guard.remove(&dev_key);
+                    sync_display_override_crash_marker(&guard);
+                }
+            }
+            reset_win_capture_caches();
+            return Ok(kuku_proto::AppliedDisplayResolution {
+                logical: cur_pels,
+                pixel: cur_pels,
+                hi_dpi: hi_now,
+            });
         }
-        let hi_now = apply_windows_monitor_hidpi_scale(
-            &dev_key,
-            cur_pels.0,
-            cur_pels.1,
-            explicit_hi,
-            !monitor.is_virtual && !persist_os,
-        );
-        if persist_os && let Ok(mut guard) = saved_lock.lock() {
-            guard.remove(&dev_key);
-            sync_display_override_crash_marker(&guard);
-        }
-        reset_win_capture_caches();
-        return Ok(kuku_proto::AppliedDisplayResolution {
-            logical: cur_pels,
-            pixel: cur_pels,
-            hi_dpi: hi_now,
-        });
     }
 
     // Save current native/registry baseline mode before first temporary resolution change (`!persist_os`)
@@ -4942,11 +5328,11 @@ pub fn set_monitor_display_resolution(
         }
     }
 
-    // Pick best matching mode + refresh rate (up to 144Hz+) for target `(width, height)`.
-    // If `(width, height)` is not an exact DEVMODEW (e.g. from Fit-Window mode), automatically
+    // Pick best matching mode + refresh rate (up to 144Hz+) for target `(req_w, req_h)`.
+    // If `(req_w, req_h)` is not an exact DEVMODEW (e.g. from Fit-Window mode), automatically
     // snap to the closest usable aspect-ratio & pixel-density display mode.
-    let mut chosen_w = width;
-    let mut chosen_h = height;
+    let mut chosen_w = req_w;
+    let mut chosen_h = req_h;
     unsafe {
         let mut exact_hz: u32 = 0;
         let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
@@ -4965,7 +5351,7 @@ pub fn set_monitor_display_resolution(
                 break;
             }
             if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
-                if dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+                if dm.dmPelsWidth == req_w && dm.dmPelsHeight == req_h {
                     exact_hz = exact_hz.max(dm.dmDisplayFrequency);
                 }
                 candidates.push((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
@@ -4976,7 +5362,7 @@ pub fn set_monitor_display_resolution(
         if exact_hz == 0 && !candidates.is_empty() {
             let mut best_pen = f64::INFINITY;
             for (mw, mh, mhz) in candidates {
-                let pen = super::score_display_mode_fit(width, height, mw, mh)
+                let pen = super::score_display_mode_fit(req_w, req_h, mw, mh)
                     - ((mhz.min(144) as f64) * 0.0001);
                 if pen < best_pen {
                     best_pen = pen;
@@ -5057,6 +5443,45 @@ pub fn set_monitor_display_resolution(
             ));
         }
     }
+    let hi_now = if let Some(explicit_hi) = hi_dpi {
+        match apply_windows_monitor_hidpi_scale(
+            &dev_key,
+            chosen_w,
+            chosen_h,
+            explicit_hi,
+            !monitor.is_virtual && !persist_os,
+        ) {
+            Ok(hi) => hi,
+            Err(err) if promoted_for_hidpi => {
+                if newly_saved
+                    && let Ok(mut guard) = saved_lock.lock()
+                    && let Some(saved) = guard.remove(&dev_key)
+                {
+                    sync_display_override_crash_marker(&guard);
+                    unsafe {
+                        restore_single_saved_display_mode(&saved);
+                    }
+                }
+                reset_win_capture_caches();
+                return Err(err);
+            }
+            Err(_) => query_windows_monitor_dpi_scale(&dev_key)
+                .map(|d| d.cur_percent > 100)
+                .or_else(|| {
+                    query_windows_monitor_effective_dpi_hi(
+                        monitor.native_id as usize as *mut c_void,
+                    )
+                })
+                .unwrap_or(false),
+        }
+    } else {
+        query_windows_monitor_dpi_scale(&dev_key)
+            .map(|d| d.cur_percent > 100)
+            .or_else(|| {
+                query_windows_monitor_effective_dpi_hi(monitor.native_id as usize as *mut c_void)
+            })
+            .unwrap_or(false)
+    };
     if persist_os {
         if let Ok(mut guard) = saved_lock.lock() {
             guard.remove(&dev_key);
@@ -5068,17 +5493,6 @@ pub fn set_monitor_display_resolution(
             g.remove(&dev_key);
         }
     }
-    let hi_now = if let Some(explicit_hi) = hi_dpi {
-        apply_windows_monitor_hidpi_scale(
-            &dev_key,
-            chosen_w,
-            chosen_h,
-            explicit_hi,
-            !monitor.is_virtual && !persist_os,
-        )
-    } else {
-        query_windows_monitor_dpi_scale(&dev_key).is_some_and(|d| d.cur_percent > 100)
-    };
     reset_win_capture_caches();
     Ok(kuku_proto::AppliedDisplayResolution {
         logical: (chosen_w, chosen_h),
@@ -6102,6 +6516,7 @@ pub struct UacBoundCaptureState {
     last_want_cursor: bool,
     last_out_hash: u64,
     has_out_hash: bool,
+    last_logged_tier: u8,
     gdi: WinGdiCaptureCache,
 }
 
@@ -6120,6 +6535,7 @@ impl UacBoundCaptureState {
             last_want_cursor: false,
             last_out_hash: 0,
             has_out_hash: false,
+            last_logged_tier: 0,
             gdi: WinGdiCaptureCache::empty(),
         }
     }
@@ -6185,7 +6601,8 @@ impl UacBoundCaptureState {
                 } else {
                     6
                 };
-                let (outcome, loss, _) = dup.capture_rgba(&mon, want_cursor, wait_ms, false);
+                let (outcome, loss, _) =
+                    dup.capture_rgba(&mon, want_cursor, wait_ms, false, &mut self.last_logged_tier);
                 if loss != DxgiLossReason::None {
                     self.dxgi = None;
                     self.dxgi_emitted_any = false;
@@ -6884,6 +7301,7 @@ struct WinThreadLocalCaptureEngine {
     dxgi: WinDxgiState,
     wgc: WinWgcState,
     gdi: WinGdiCaptureCache,
+    last_logged_tier: u8,
     observed_reset_epoch: u64,
     observed_cursor_epoch: u32,
     observed_keyframe_epoch: u32,
@@ -6905,6 +7323,7 @@ impl WinThreadLocalCaptureEngine {
         self.wgc.capturer = None;
         self.wgc.last_init_fail = None;
         self.wgc.stalled_monitor = None;
+        self.last_logged_tier = 0;
         self.uac_frame_delivered = false;
         self.gdi.release_resources();
     }
@@ -6985,7 +7404,13 @@ impl WinThreadLocalCaptureEngine {
             return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
         };
         let had_emitted = dup.emitted_initial && !force_seed;
-        let (outcome, loss, tenths) = dup.capture_rgba(monitor, want_cursor, wait_ms, force_seed);
+        let (outcome, loss, tenths) = dup.capture_rgba(
+            monitor,
+            want_cursor,
+            wait_ms,
+            force_seed,
+            &mut self.last_logged_tier,
+        );
         match loss {
             DxgiLossReason::None => {
                 if matches!(outcome, DxgiCaptureOutcome::Frame(..)) {
@@ -7061,7 +7486,7 @@ impl WinThreadLocalCaptureEngine {
         let Some(ref mut cap) = self.wgc.capturer else {
             return DxgiCaptureOutcome::FallbackGdi;
         };
-        match cap.capture_rgba(want_cursor) {
+        match cap.capture_rgba(want_cursor, &mut self.last_logged_tier) {
             WgcCaptureResult::Outcome(out) => out,
             WgcCaptureResult::Stalled => {
                 self.wgc.capturer = None;
@@ -7157,8 +7582,12 @@ impl WinThreadLocalCaptureEngine {
             };
             if self.dxgi.duplicator.is_none() && !force_emit {
                 log_win_capture_tier_once(
+                    &mut self.last_logged_tier,
                     3,
-                    &format!("windows vblank capture active tier=GDI out={out_w}x{out_h}"),
+                    &format!(
+                        "windows vblank capture active tier=GDI monitor={} out={out_w}x{out_h}",
+                        monitor.id
+                    ),
                 );
             }
             let tenths = (t_gdi.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
@@ -7500,6 +7929,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             stalled_monitor: None,
         },
         gdi: WinGdiCaptureCache::empty(),
+        last_logged_tier: 0,
         observed_reset_epoch: WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire),
         observed_cursor_epoch: WIN_CURSOR_CONFIG_EPOCH.load(Ordering::Acquire),
         observed_keyframe_epoch: WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire),
@@ -7555,10 +7985,22 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         }
 
         // 2. Lock-free reset / cursor-toggle epoch checks
+        let mut mon = slot
+            .monitor
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone());
         let cur_reset = WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire);
         if cur_reset != eng.observed_reset_epoch {
             eng.observed_reset_epoch = cur_reset;
             eng.release_all();
+            let mon_id = mon.id.clone();
+            if let Some(fresh) = list_monitors().into_iter().find(|m| m.id == mon_id) {
+                if let Ok(mut mg) = slot.monitor.write() {
+                    *mg = fresh.clone();
+                }
+                mon = fresh;
+            }
             let evicted = {
                 let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
                 slot.latest_seq.store(0, Ordering::Release);
@@ -7578,11 +8020,6 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             eng.gdi.has_hash = false;
         }
 
-        let mon = slot
-            .monitor
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone());
         let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(8, 144);
         let mon_hz = mon.refresh_rate.clamp(30, 240);
 
@@ -7594,14 +8031,24 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                 .unwrap_or(false);
         let cur_kf_ep = WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire);
         let kf_requested = cur_kf_ep != eng.observed_keyframe_epoch;
+        let mut wgc_live_preserved = false;
         if kf_requested {
             eng.observed_keyframe_epoch = cur_kf_ep;
             if let Some(ref mut wgc) = eng.wgc.capturer {
-                wgc.has_hash = false;
+                if wgc.emitted_frames > 0 && has_live_frame {
+                    // `SharedStreamHub` re-encodes `slot.latest` directly as an IDR keyframe;
+                    // keep `wgc.has_hash = true` so `WinWgcCapturer` never spin-sleeps 20ms and
+                    // oscillates `WGC <-> GDI` on static screens.
+                    wgc_live_preserved = true;
+                } else {
+                    wgc.has_hash = false;
+                }
             }
-            eng.gdi.has_hash = false;
+            if !wgc_live_preserved {
+                eng.gdi.has_hash = false;
+            }
         }
-        let effective_has_live = has_live_frame && !kf_requested;
+        let effective_has_live = has_live_frame && (!kf_requested || wgc_live_preserved);
 
         // 3. When QoS target_fps < monitor refresh rate (and a live frame is already seeded),
         //    sleep until 1.5ms before due time (interruptible in 0µs by `wake_capture`), then
@@ -10699,8 +11146,16 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
                     .into(),
             );
         }
+        super::stamp_clipboard_write_seq(u64::from(seq_after), super::now_clipboard_epoch_ms());
     }
     Ok(())
+}
+
+pub fn poll_clipboard_seq_probe() -> u64 {
+    if cfg!(test) {
+        return 0;
+    }
+    unsafe { u64::from(GetClipboardSequenceNumber()) }
 }
 
 #[repr(C)]
@@ -10724,13 +11179,18 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
     }
     unsafe {
         let seq = u64::from(GetClipboardSequenceNumber());
+        let updated_at_ms = super::observe_clipboard_seq(seq);
+        let age_ms = super::clipboard_age_ms(updated_at_ms);
         let cache = WIN_CLIPBOARD_BUNDLE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
         if seq != 0
             && let Ok(guard) = cache.lock()
             && let Some((cached_seq, ref cached_bundle)) = *guard
             && cached_seq == seq
         {
-            return Ok(cached_bundle.clone());
+            let mut out = cached_bundle.clone();
+            out.updated_at_ms = updated_at_ms;
+            out.age_ms = age_ms;
+            return Ok(out);
         }
         if !open_clipboard_with_retry() {
             return Err(format!(
@@ -10790,6 +11250,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     text: String::new(),
                     files,
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 }
             } else {
                 super::LocalClipboardBundle {
@@ -10797,6 +11259,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     text: String::new(),
                     files: Vec::new(),
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 }
             }
         } else {
@@ -10827,6 +11291,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     text,
                     files: Vec::new(),
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 }
             } else {
                 super::LocalClipboardBundle {
@@ -10834,6 +11300,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     text: String::new(),
                     files: Vec::new(),
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 }
             }
         };
@@ -10943,7 +11411,9 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
             GlobalFree(h_eff);
         }
         CloseClipboard();
-        Ok(u64::from(GetClipboardSequenceNumber()))
+        let next_seq = u64::from(GetClipboardSequenceNumber());
+        super::stamp_clipboard_write_seq(next_seq, super::now_clipboard_epoch_ms());
+        Ok(next_seq)
     }
 }
 
@@ -11468,13 +11938,12 @@ pub fn resolve_drop_target_at(
 }
 
 pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
+    let empty_drag = || super::LocalClipboardBundle {
+        kind: "empty".into(),
+        ..Default::default()
+    };
     if cfg!(test) {
-        return super::LocalClipboardBundle {
-            kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
-        };
+        return empty_drag();
     }
     const VK_LBUTTON: i32 = 0x01;
     const GA_ROOT: u32 = 2;
@@ -11486,22 +11955,12 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
     let remote_held = WIN_DRAG_LEFT_HELD.load(Ordering::Relaxed);
     let hw_held = (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0;
     if !remote_held && !hw_held {
-        return super::LocalClipboardBundle {
-            kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
-        };
+        return empty_drag();
     }
 
     let mut cur_pt = POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut cur_pt) } == 0 {
-        return super::LocalClipboardBundle {
-            kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
-        };
+        return empty_drag();
     }
     let down_x = WIN_DRAG_DOWN_X.load(Ordering::Relaxed);
     let down_y = WIN_DRAG_DOWN_Y.load(Ordering::Relaxed);
@@ -11509,12 +11968,7 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
         let dx = (cur_pt.x - down_x) as f64;
         let dy = (cur_pt.y - down_y) as f64;
         if dx.hypot(dy) < 12.0 {
-            return super::LocalClipboardBundle {
-                kind: "empty".into(),
-                text: String::new(),
-                files: Vec::new(),
-                seq: 0,
-            };
+            return empty_drag();
         }
     }
 
@@ -11528,12 +11982,7 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
     };
     let down_hwnd = unsafe { WindowFromPoint(origin_pt) };
     if down_hwnd.is_null() {
-        return super::LocalClipboardBundle {
-            kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
-        };
+        return empty_drag();
     }
 
     let tid = unsafe { GetWindowThreadProcessId(down_hwnd, ptr::null_mut()) };
@@ -11541,12 +11990,7 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
         let mut gti: GUITHREADINFO = unsafe { zeroed() };
         gti.cb_size = size_of::<GUITHREADINFO>() as u32;
         if unsafe { GetGUIThreadInfo(tid, &mut gti) } != 0 && (gti.flags & GUI_INMOVESIZE) != 0 {
-            return super::LocalClipboardBundle {
-                kind: "empty".into(),
-                text: String::new(),
-                files: Vec::new(),
-                seq: 0,
-            };
+            return empty_drag();
         }
     }
 
@@ -11568,12 +12012,7 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
         );
 
     if !is_desktop && !is_explorer_file_canvas {
-        return super::LocalClipboardBundle {
-            kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
-        };
+        return empty_drag();
     }
 
     if !is_desktop {
@@ -11593,12 +12032,7 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
         } != 0
             && (hit == HTCAPTION || (10..=17).contains(&hit))
         {
-            return super::LocalClipboardBundle {
-                kind: "empty".into(),
-                text: String::new(),
-                files: Vec::new(),
-                seq: 0,
-            };
+            return empty_drag();
         }
     }
 
@@ -11617,12 +12051,7 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
 
     let files = super::build_clipboard_file_entries(&raw_paths, 64);
     if files.is_empty() {
-        return super::LocalClipboardBundle {
-            kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
-        };
+        return empty_drag();
     }
     let fp = files
         .iter()
@@ -11632,9 +12061,9 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
     let seq = super::fast_hash_frame_u64(fp.as_bytes()).max(1);
     super::LocalClipboardBundle {
         kind: "files".into(),
-        text: String::new(),
         files,
         seq,
+        ..Default::default()
     }
 }
 

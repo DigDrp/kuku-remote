@@ -43,6 +43,7 @@ import {
   formatRelativeOfflineAgo,
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
+import type { SettingsMenuSection } from "./SettingsCenterView";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -87,7 +88,10 @@ export interface DesktopSplitHomeProps {
   onRefreshSync: () => void;
   onOpenAddModal: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (
+    section?: SettingsMenuSection,
+    opts?: { toggleIfActive?: boolean }
+  ) => void;
   onOpenFeedback: () => void;
   onSaveDeviceName?: (deviceName: string | null) => void;
   onSignOut?: () => void;
@@ -585,33 +589,44 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     ? localPeerCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
     : "— — —";
 
-  const handlePrimaryEnter = (item: SidebarItem, viewOnly = false) => {
+  const handlePrimaryEnter = (
+    item: SidebarItem,
+    viewOnly = false,
+    preferredTarget?: RemoteTargetSummary
+  ) => {
     if (item.kind === "connected") {
+      const chosenTarget = preferredTarget ?? item.target;
       if (
         item.platformKind === "vm" &&
         !item.online &&
-        item.target.capabilities.android?.supports_vm_lifecycle
+        chosenTarget.capabilities.android?.supports_vm_lifecycle
       ) {
-        onControlTarget(item.host.host_id, item.target.id, "start");
+        onControlTarget(item.host.host_id, chosenTarget.id, "start");
         return;
       }
       if (
-        item.target.capabilities.node_kind === "linux_server" ||
-        item.target.resolution[0] === 0
+        chosenTarget.capabilities.node_kind === "linux_server" ||
+        chosenTarget.resolution[0] === 0
       ) {
-        onOpenTerminalForTarget(item.host.host_id, item.target.id);
+        onOpenTerminalForTarget(item.host.host_id, chosenTarget.id);
         return;
       }
-      onEnterVmControl(item.host.host_id, item.target, viewOnly);
+      onEnterVmControl(item.host.host_id, chosenTarget, viewOnly);
       return;
     }
     if (!item.online || item.hostDisabled || connecting) return;
     if (item.node.node_kind === "linux_server") {
-      onEnterCloudTarget(item.node, item.target?.id ?? "primary", "terminal", false);
+      onEnterCloudTarget(
+        item.node,
+        preferredTarget?.id ?? item.target?.id ?? "primary",
+        "terminal",
+        false
+      );
       return;
     }
-    if (item.target) {
-      onEnterCloudTarget(item.node, item.target.id, "window", viewOnly);
+    const cloudTargetId = preferredTarget?.id ?? item.target?.id;
+    if (cloudTargetId) {
+      onEnterCloudTarget(item.node, cloudTargetId, "window", viewOnly);
     } else {
       onConnectCloudNode(item.node, undefined, viewOnly);
     }
@@ -819,13 +834,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             className="kr-pro-tb-icon"
             style={{ position: "relative" }}
             title={t("proHome.menuAnnouncements")}
-            onClick={() => {
-              if (onOpenAnnouncements) {
-                onOpenAnnouncements();
-              } else {
-                onOpenSettings();
-              }
-            }}
+            onClick={() =>
+              onOpenAnnouncements ? onOpenAnnouncements() : onOpenSettings("announcements")
+            }
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
@@ -866,7 +877,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             type="button"
             className={`kr-pro-tb-icon${activeSection === "settings" ? " active" : ""}`}
             title={t("proHome.footerSettings")}
-            onClick={onOpenSettings}
+            onClick={() => onOpenSettings(undefined, { toggleIfActive: true })}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="3" />
@@ -952,7 +963,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   className="kr-pro-dropdown-item"
                   onClick={() => {
                     setUserMenuOpen(false);
-                    onOpenSettings();
+                    onOpenSettings("account");
                   }}
                 >
                   {t("proHome.footerSettings")}
@@ -988,9 +999,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         </div>
       </header>
 
-      {/* 2. Main Split Body (`248px BG_Sidebar` + Flexible Content Pane, or Full-Bleed Screen Wall) */}
+      {/* 2. Main Split Body (`248px BG_Sidebar` + Flexible Content Pane, or Full-Bleed Screen Wall / Settings) */}
       <div className="kr-pro-split-body">
-        {activeSection === "wall" && transferSubView ? (
+        {(activeSection === "wall" || activeSection === "settings") && transferSubView ? (
           transferSubView
         ) : (
           <>
@@ -1270,7 +1281,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         <main className="kr-pro-content kr-scroll">
           {(activeSection === "transfer" ||
             activeSection === "apps" ||
-            activeSection === "settings" ||
             activeSection === "terminal") &&
           transferSubView ? (
             transferSubView
@@ -1319,7 +1329,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onOpenWall={() => onChangeSection("wall")}
               onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
               onInstallApk={() => void handleInstallApkQuick()}
-              onOpenSettings={onOpenSettings}
+              onOpenSettings={() => onOpenSettings("security")}
             />
           ) : paneMode === "assist" ? (
             /* KuKu Pro Two-Column Remote Assist Page (`DeviceAssist`) */
@@ -1641,7 +1651,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </div>
                     )}
                   </div>
-                  <button type="button" className="kr-btn" onClick={onOpenSettings}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={() => onOpenSettings("security")}
+                  >
                     {t("proHome.footerSettings")}
                   </button>
                 </div>
@@ -1866,12 +1880,26 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       apkInstalling={apkInstalling}
                       onSelectDevice={(key) => setSelectedItemKey(key)}
                       onJumpToDeviceManager={() => setPaneMode("manager")}
-                      onPrimaryEnter={(item, viewOnly) => handlePrimaryEnter(item, viewOnly)}
-                      onEnterDisplayTarget={(item, disp) => {
+                      onPrimaryEnter={(item, viewOnly, preferredTarget) =>
+                        handlePrimaryEnter(item, viewOnly, preferredTarget)
+                      }
+                      onEnterDisplayTarget={(item, disp, viewOnly) => {
+                        const vo = viewOnly ?? false;
                         if (item.kind === "connected") {
-                          onEnterVmControl(item.host.host_id, disp, false);
+                          if (
+                            disp.capabilities.node_kind === "linux_server" ||
+                            disp.resolution[0] === 0
+                          ) {
+                            onOpenTerminalForTarget(item.host.host_id, disp.id);
+                            return;
+                          }
+                          onEnterVmControl(item.host.host_id, disp, vo);
                         } else if (item.online && !item.hostDisabled) {
-                          onEnterCloudTarget(item.node, disp.id, "window", false);
+                          if (item.node.node_kind === "linux_server") {
+                            onEnterCloudTarget(item.node, disp.id, "terminal", false);
+                            return;
+                          }
+                          onEnterCloudTarget(item.node, disp.id, "window", vo);
                         }
                       }}
                       onToggleWallPin={toggleSelectedWallPin}
@@ -1927,11 +1955,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onShowToast={onShowToast}
                       onStartControlWithRecording={
                         onStartControlWithRecording
-                          ? (item) => {
+                          ? (item, preferredTarget) => {
                               if (item.kind === "connected") {
-                                onStartControlWithRecording(item.host.host_id, item.target);
+                                onStartControlWithRecording(
+                                  item.host.host_id,
+                                  preferredTarget ?? item.target
+                                );
                               } else {
-                                handlePrimaryEnter(item, false);
+                                handlePrimaryEnter(item, false, preferredTarget);
                               }
                             }
                           : undefined
@@ -1939,35 +1970,44 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     />
 
                     {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
-                      <div className="kr-pro-controlling-card" style={{ maxWidth: 1340, margin: "0 auto", width: "100%" }}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                            <span className="kr-pro-state-dot controlled" />
-                            <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                              {t("proHome.controllingBadge")} ·{" "}
-                              {t("proHome.controllingCountDesc", {
-                                count: agentHostStatus!.active_controllers!.length,
-                              })}
-                            </span>
-                            {(() => {
-                              const primaryCtrl = agentHostStatus!.active_controllers![0];
-                              if (!primaryCtrl) return null;
-                              const chip = resolveIncomingControllerTransport(t, primaryCtrl);
-                              return (
-                                <span className={`kr-pro-transport-chip ${chip.tone}`}>
-                                  {chip.label}
-                                </span>
-                              );
-                            })()}
+                      <div
+                        style={{
+                          padding: "0 24px 20px",
+                          width: "100%",
+                          maxWidth: 1340,
+                          margin: "0 auto",
+                        }}
+                      >
+                        <div className="kr-pro-controlling-card" style={{ width: "100%" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <span className="kr-pro-state-dot controlled" />
+                              <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                                {t("proHome.controllingBadge")} ·{" "}
+                                {t("proHome.controllingCountDesc", {
+                                  count: agentHostStatus!.active_controllers!.length,
+                                })}
+                              </span>
+                              {(() => {
+                                const primaryCtrl = agentHostStatus!.active_controllers![0];
+                                if (!primaryCtrl) return null;
+                                const chip = resolveIncomingControllerTransport(t, primaryCtrl);
+                                return (
+                                  <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                                    {chip.label}
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            <button
+                              type="button"
+                              className="kr-btn danger"
+                              style={{ height: 30, fontSize: 12 }}
+                              onClick={onDisconnectAllControllers}
+                            >
+                              {t("proHome.controllingDisconnectAll")}
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            className="kr-btn danger"
-                            style={{ height: 30, fontSize: 12 }}
-                            onClick={onDisconnectAllControllers}
-                          >
-                            {t("proHome.controllingDisconnectAll")}
-                          </button>
                         </div>
                       </div>
                     )}

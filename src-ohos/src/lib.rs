@@ -1235,6 +1235,7 @@ impl OhosRemoteRuntime {
                 wan_addrs: Vec::new(),
                 requires_pin: hosting_active && self.agent_backend.requires_pin(),
                 targets,
+                ext: kuku_proto::KrpExtBag::new(),
             },
             initial_policy,
             host_backend,
@@ -3675,6 +3676,28 @@ impl OhosRemoteRuntime {
                     .await?;
                 Ok(Value::Null)
             }
+            "get_remote_clipboard_bundle" => {
+                let host_id = args
+                    .get("hostId")
+                    .and_then(Value::as_str)
+                    .ok_or("missing hostId")?;
+                let target_id = args
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("display-0");
+                let bundle = self
+                    .get_client(host_id)?
+                    .get_clipboard_bundle(target_id)
+                    .await?;
+                Ok(json!({
+                    "kind": bundle.kind,
+                    "text": bundle.text,
+                    "files": bundle.files,
+                    "seq": bundle.seq,
+                    "updated_at_ms": bundle.updated_at_ms,
+                    "age_ms": bundle.age_ms,
+                }))
+            }
             "capture_target_thumbnail" => {
                 let host_id = args
                     .get("hostId")
@@ -4973,7 +4996,29 @@ impl OhosRemoteRuntime {
                 self.agent_backend.sync_local_clipboard(text);
                 Ok(Value::Null)
             }
+            "note_local_clipboard_updated" => {
+                let ts = args.get("updatedAtMs").and_then(Value::as_u64).unwrap_or(0);
+                self.agent_backend.note_local_clipboard_updated(ts);
+                Ok(Value::Null)
+            }
             "read_local_clipboard_text" => Ok(json!(self.agent_backend.read_local_clipboard())),
+            "read_local_clipboard_bundle" => {
+                let (text, seq, updated_at_ms) = self.agent_backend.read_local_clipboard_snapshot();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let age_ms = (updated_at_ms > 0).then(|| now_ms.saturating_sub(updated_at_ms));
+                let kind = if text.is_empty() { "empty" } else { "text" };
+                Ok(json!({
+                    "kind": kind,
+                    "text": text,
+                    "files": [],
+                    "seq": seq,
+                    "updated_at_ms": updated_at_ms,
+                    "age_ms": age_ms,
+                }))
+            }
             "write_local_clipboard_text" => {
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                 self.agent_backend.sync_local_clipboard(text);
@@ -5780,6 +5825,7 @@ impl OhosRemoteRuntime {
             requires_pin: pin_opt.is_some(),
             targets: existing.cached_targets(),
             last_seen_ms: 0,
+            ext: kuku_proto::KrpExtBag::new(),
         });
 
         let sh_for_punch = standby_sh

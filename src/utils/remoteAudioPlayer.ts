@@ -9,6 +9,15 @@ const OP_AUDIO_FRAME = 0x13;
 const AUDIO_HEADER_LEN = 16;
 const CODEC_PCM16_LE = 0;
 const CODEC_IMA_ADPCM_STEREO = 1;
+const MAX_PENDING_RESUME_PACKETS = 4;
+
+const GESTURE_UNLOCK_EVENTS = [
+  "pointerdown",
+  "pointerup",
+  "click",
+  "touchend",
+  "keydown",
+] as const;
 
 const IMA_INDEX_TABLE = new Int8Array([
   -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
@@ -21,6 +30,29 @@ const IMA_STEP_TABLE = new Int32Array([
   2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
   10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
 ]);
+
+/**
+ * Returns `true` on Apple WebKit (`WKWebView` on macOS / iOS / iPadOS and Safari).
+ *
+ * On WebKit, calling `AudioContext.suspend()` on an idle timer prevents subsequent asynchronous
+ * `AudioContext.resume()` calls inside `WebSocket.onmessage` from resolving without a brand-new
+ * synchronous user gesture (`click` / `pointerup` / `touchend` / `keydown`), permanently muting
+ * remote audio whenever music starts playing after >3s of silence. CoreAudio natively idles an
+ * empty `AudioContext` at ~0% CPU on macOS/iOS, whereas Windows WASAPI shared-mode streams benefit
+ * from explicit 3s idle suspension in Chromium/WebView2.
+ */
+export function isWebKitAudioEngine(userAgent?: string): boolean {
+  const ua =
+    userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent ?? "" : "");
+  if (!ua) return false;
+  if (/(?:iPhone|iPad|iPod)/i.test(ua)) {
+    return true;
+  }
+  return (
+    /AppleWebKit/i.test(ua) &&
+    !/(?:Chrome|Chromium|CriOS|Edg|OPR|Electron)/i.test(ua)
+  );
+}
 
 export function isRemoteAudioPacket(buf: ArrayBuffer): boolean {
   if (buf.byteLength < AUDIO_HEADER_LEN) return false;
@@ -38,23 +70,98 @@ export class RemoteAudioStreamPlayer {
   private lastResumeAttemptAt = 0;
   private lastPacketAtMs = 0;
   private idleSuspendTimer: number | null = null;
-  private idleSuspended = false;
+  private readonly allowIdleSuspend: boolean;
+  private primed = false;
+  private resumeInFlight = false;
+  private pendingPackets: ArrayBuffer[] = [];
   private enabled = true;
   private disposed = false;
   private unlockHandler: (() => void) | null = null;
 
-  constructor(initialEnabled = true) {
+  constructor(initialEnabled = true, allowIdleSuspendOverride?: boolean) {
     this.enabled = initialEnabled;
+    this.allowIdleSuspend = allowIdleSuspendOverride ?? !isWebKitAudioEngine();
     if (typeof window !== "undefined") {
       this.unlockHandler = () => {
-        if (this.ctx && this.ctx.state === "suspended" && this.enabled && !this.idleSuspended) {
-          void this.ctx.resume().catch(() => {});
-          this.ensureIdleSuspendTimer();
+        if (!this.enabled || this.disposed) return;
+        // Create & prime `AudioContext` synchronously inside the user gesture even BEFORE the
+        // remote host emits its first `OP_AUDIO_FRAME` (e.g. while the user clicks inside a silent
+        // macOS desktop to launch a music player), and use capture phase so child `stopPropagation()`
+        // in stage overlays/toolbars never blocks WebAudio activation.
+        const ctx = this.ensureContext();
+        if (!ctx) return;
+        const state = ctx.state as string;
+        if (state !== "running") {
+          this.tryResumeContext(ctx, true);
+        } else {
+          this.primeSilentBufferIfNeeded(ctx);
+          this.flushPendingPackets();
+        }
+        this.ensureIdleSuspendTimer();
+      };
+      for (const evName of GESTURE_UNLOCK_EVENTS) {
+        window.addEventListener(evName, this.unlockHandler, {
+          capture: true,
+          passive: true,
+        });
+      }
+    }
+  }
+
+  private primeSilentBufferIfNeeded(ctx: AudioContext) {
+    if (this.primed || this.disposed || !this.gainNode) return;
+    if ((ctx.state as string) !== "running") return;
+    try {
+      const silent = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(this.gainNode);
+      src.onended = () => {
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
         }
       };
-      window.addEventListener("pointerdown", this.unlockHandler, { passive: true });
-      window.addEventListener("keydown", this.unlockHandler, { passive: true });
-      window.addEventListener("touchstart", this.unlockHandler, { passive: true });
+      src.start(0);
+      this.primed = true;
+    } catch {
+      // ignore
+    }
+  }
+
+  private tryResumeContext(ctx: AudioContext, fromUserGesture: boolean) {
+    if (this.disposed) return;
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (!fromUserGesture) {
+      if (this.resumeInFlight && nowMs - this.lastResumeAttemptAt < 400) {
+        return;
+      }
+      if (nowMs - this.lastResumeAttemptAt < 120) {
+        return;
+      }
+    }
+    this.lastResumeAttemptAt = nowMs;
+    this.resumeInFlight = true;
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.then === "function") {
+        void p
+          .then(() => {
+            this.resumeInFlight = false;
+            if (this.disposed || !this.enabled || this.ctx !== ctx) return;
+            this.primeSilentBufferIfNeeded(ctx);
+            this.flushPendingPackets();
+            this.ensureIdleSuspendTimer();
+          })
+          .catch(() => {
+            this.resumeInFlight = false;
+          });
+      } else {
+        this.resumeInFlight = false;
+      }
+    } catch {
+      this.resumeInFlight = false;
     }
   }
 
@@ -66,12 +173,17 @@ export class RemoteAudioStreamPlayer {
   }
 
   private ensureIdleSuspendTimer(minDelayMs = 3000) {
-    if (this.disposed || typeof window === "undefined" || this.idleSuspendTimer !== null) {
+    if (
+      !this.allowIdleSuspend ||
+      this.disposed ||
+      typeof window === "undefined" ||
+      this.idleSuspendTimer !== null
+    ) {
       return;
     }
     this.idleSuspendTimer = window.setTimeout(() => {
       this.idleSuspendTimer = null;
-      if (this.disposed || !this.ctx) return;
+      if (this.disposed || !this.ctx || !this.allowIdleSuspend) return;
       const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
       const idleForMs = this.lastPacketAtMs > 0 ? nowMs - this.lastPacketAtMs : 3000;
       const remainingDrainMs = Math.max(0, (this.nextPlayTime - this.ctx.currentTime) * 1000);
@@ -81,8 +193,7 @@ export class RemoteAudioStreamPlayer {
         );
         return;
       }
-      if (this.ctx.state === "running") {
-        this.idleSuspended = true;
+      if ((this.ctx.state as string) === "running") {
         this.nextPlayTime = 0;
         void this.ctx.suspend().catch(() => {});
       }
@@ -95,11 +206,15 @@ export class RemoteAudioStreamPlayer {
       this.gainNode.gain.setValueAtTime(on ? 1.0 : 0.0, this.ctx.currentTime);
     }
     if (on) {
-      if (this.ctx && this.ctx.state === "suspended" && !this.idleSuspended) {
-        void this.ctx.resume().catch(() => {});
-      }
-      if (this.ctx && this.ctx.state === "running") {
-        this.ensureIdleSuspendTimer();
+      const ctx = this.ensureContext();
+      if (ctx) {
+        if ((ctx.state as string) !== "running") {
+          this.tryResumeContext(ctx, true);
+        } else {
+          this.primeSilentBufferIfNeeded(ctx);
+          this.flushPendingPackets();
+          this.ensureIdleSuspendTimer();
+        }
       }
     } else {
       this.stop();
@@ -108,9 +223,12 @@ export class RemoteAudioStreamPlayer {
 
   public stop() {
     this.clearIdleSuspendTimer();
+    this.pendingPackets.length = 0;
     this.nextPlayTime = 0;
-    if (this.ctx && this.ctx.state === "running") {
-      this.idleSuspended = true;
+    if (this.ctx && this.gainNode) {
+      this.gainNode.gain.setValueAtTime(0.0, this.ctx.currentTime);
+    }
+    if (this.allowIdleSuspend && this.ctx && (this.ctx.state as string) === "running") {
       void this.ctx.suspend().catch(() => {});
     }
   }
@@ -123,8 +241,8 @@ export class RemoteAudioStreamPlayer {
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtor) return null;
       try {
-        // Use the OS native output sample rate (e.g. 48kHz/44.1kHz on Windows WASAPI) while
-        // creating 24kHz `AudioBuffer`s so WebAudio resamples cleanly without WASAPI APO crashes.
+        // Use the OS native output sample rate (e.g. 48kHz/44.1kHz on Windows WASAPI & macOS CoreAudio)
+        // while creating 24kHz `AudioBuffer`s so WebAudio resamples cleanly without WASAPI APO crashes.
         this.ctx = new AudioCtor({
           latencyHint: "interactive",
         });
@@ -135,12 +253,39 @@ export class RemoteAudioStreamPlayer {
           return null;
         }
       }
-      this.gainNode = this.ctx.createGain();
+      const createdCtx = this.ctx;
+      this.gainNode = createdCtx.createGain();
       this.gainNode.gain.value = this.enabled ? 1.0 : 0.0;
-      this.gainNode.connect(this.ctx.destination);
+      this.gainNode.connect(createdCtx.destination);
+      createdCtx.onstatechange = () => {
+        if (this.disposed || !this.enabled || this.ctx !== createdCtx) return;
+        if ((createdCtx.state as string) === "running") {
+          this.resumeInFlight = false;
+          this.primeSilentBufferIfNeeded(createdCtx);
+          this.flushPendingPackets();
+          this.ensureIdleSuspendTimer();
+        }
+      };
     }
     this.ensureIdleSuspendTimer();
     return this.ctx;
+  }
+
+  private flushPendingPackets() {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.gainNode ||
+      (this.ctx.state as string) !== "running" ||
+      this.pendingPackets.length === 0
+    ) {
+      return;
+    }
+    const queued = this.pendingPackets.splice(0, this.pendingPackets.length);
+    for (const pkt of queued) {
+      this.decodeAndScheduleRunningPacket(this.ctx, this.gainNode, pkt);
+    }
   }
 
   public enqueuePacket(buf: ArrayBuffer) {
@@ -149,9 +294,6 @@ export class RemoteAudioStreamPlayer {
     }
     const dv = new DataView(buf);
     if (dv.getUint8(0) !== OP_AUDIO_FRAME) return;
-    const codec = dv.getUint8(1);
-    const channels = Math.max(1, Math.min(2, dv.getUint8(2)));
-    const sampleRate = Math.max(8000, Math.min(48000, dv.getUint32(4, true) || 24000));
     const samplesPerCh = dv.getUint16(12, true);
     const payloadLen = dv.getUint16(14, true);
     if (samplesPerCh === 0 || samplesPerCh > 4096) return;
@@ -159,21 +301,45 @@ export class RemoteAudioStreamPlayer {
 
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     this.lastPacketAtMs = nowMs;
-    this.idleSuspended = false;
 
     const ctx = this.ensureContext();
     if (!ctx || !this.gainNode) return;
-    if (ctx.state === "suspended") {
-      if (nowMs - this.lastResumeAttemptAt >= 120) {
-        this.lastResumeAttemptAt = nowMs;
-        void ctx.resume().catch(() => {});
+    const state = ctx.state as string;
+    if (state !== "running") {
+      // Retain a bounded 80ms ring while `ctx.resume()` resolves asynchronously so waking from
+      // idle suspend or gesture unlock never drops the initial audio frames.
+      if (this.pendingPackets.length >= MAX_PENDING_RESUME_PACKETS) {
+        this.pendingPackets.shift();
+      }
+      this.pendingPackets.push(buf.byteLength === AUDIO_HEADER_LEN + payloadLen ? buf.slice(0) : buf.slice(0, AUDIO_HEADER_LEN + payloadLen));
+      if (state === "suspended" || state === "interrupted") {
+        this.tryResumeContext(ctx, false);
       }
       this.ensureIdleSuspendTimer();
       return;
     }
-    // Never schedule or accumulate AudioBufferSourceNodes while WebAudio is not running or saturated!
-    if (ctx.state !== "running" || this.inFlightNodes >= 10) return;
+
+    if (this.pendingPackets.length > 0) {
+      this.flushPendingPackets();
+    }
     this.ensureIdleSuspendTimer();
+    this.decodeAndScheduleRunningPacket(ctx, this.gainNode, buf);
+  }
+
+  private decodeAndScheduleRunningPacket(
+    ctx: AudioContext,
+    gainNode: GainNode,
+    buf: ArrayBuffer
+  ) {
+    if (this.inFlightNodes >= 12) return;
+    const dv = new DataView(buf);
+    const codec = dv.getUint8(1);
+    const channels = Math.max(1, Math.min(2, dv.getUint8(2)));
+    const sampleRate = Math.max(8000, Math.min(48000, dv.getUint32(4, true) || 24000));
+    const samplesPerCh = dv.getUint16(12, true);
+    const payloadLen = dv.getUint16(14, true);
+    if (samplesPerCh === 0 || samplesPerCh > 4096) return;
+    if (buf.byteLength < AUDIO_HEADER_LEN + payloadLen) return;
 
     const audioBuf = ctx.createBuffer(channels, samplesPerCh, sampleRate);
     const left = audioBuf.getChannelData(0);
@@ -235,14 +401,14 @@ export class RemoteAudioStreamPlayer {
     }
 
     const now = ctx.currentTime;
-    if (this.nextPlayTime < now + 0.008 || this.nextPlayTime > now + 0.125) {
-      // 36ms interactive jitter cushion; clamp if drift exceeds 125ms so audio never lags video!
+    if (this.nextPlayTime < now + 0.008 || this.nextPlayTime > now + 0.145) {
+      // 36ms interactive jitter cushion; clamp if drift exceeds 145ms so audio never lags video!
       this.nextPlayTime = now + 0.036;
     }
 
     const src = ctx.createBufferSource();
     src.buffer = audioBuf;
-    src.connect(this.gainNode);
+    src.connect(gainNode);
     this.inFlightNodes += 1;
     src.onended = () => {
       this.inFlightNodes = Math.max(0, this.inFlightNodes - 1);
@@ -268,13 +434,15 @@ export class RemoteAudioStreamPlayer {
   public dispose() {
     this.disposed = true;
     this.clearIdleSuspendTimer();
+    this.pendingPackets.length = 0;
     if (typeof window !== "undefined" && this.unlockHandler) {
-      window.removeEventListener("pointerdown", this.unlockHandler);
-      window.removeEventListener("keydown", this.unlockHandler);
-      window.removeEventListener("touchstart", this.unlockHandler);
+      for (const evName of GESTURE_UNLOCK_EVENTS) {
+        window.removeEventListener(evName, this.unlockHandler, { capture: true });
+      }
       this.unlockHandler = null;
     }
     if (this.ctx) {
+      this.ctx.onstatechange = null;
       void this.ctx.close().catch(() => {});
       this.ctx = null;
       this.gainNode = null;

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -278,9 +279,17 @@ interface RemoteStageViewProps {
     files: Array<{ name: string; remotePath: string; sizeBytes: number; isDir: boolean }>;
     totalBytes: number;
     targetId?: string;
+    ageLabel?: string;
   } | null;
   onConfirmSyncRemoteClipboard?: () => void;
   onDismissRemoteClipboardBanner?: () => void;
+  pendingLocalClipboardBanner?: {
+    files: Array<{ name: string; localPath: string; sizeBytes: number; isDir: boolean }>;
+    totalBytes: number;
+    ageLabel?: string;
+  } | null;
+  onConfirmSyncLocalClipboard?: () => void;
+  onDismissLocalClipboardBanner?: () => void;
   onPasteLocalBundleToRemote?: () => void;
 }
 
@@ -723,6 +732,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     pendingRemoteClipboardBanner = null,
     onConfirmSyncRemoteClipboard,
     onDismissRemoteClipboardBanner,
+    pendingLocalClipboardBanner = null,
+    onConfirmSyncLocalClipboard,
+    onDismissLocalClipboardBanner,
     onPasteLocalBundleToRemote,
   } = props;
 
@@ -1126,9 +1138,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       : "";
   const activeDesktopSessionKey = !isMobile ? activeDesktopTargetKey : "";
   const [hiDpiOverrideMap, setHiDpiOverrideMap] = useState<Record<string, boolean>>({});
+  const [hostSupportsHiDpiMap, setHostSupportsHiDpiMap] = useState<Record<string, boolean>>({});
   const autoHiDpiProbedRef = useRef<Set<string>>(new Set());
   const activeHiDpiOverride = activeDesktopTargetKey
     ? hiDpiOverrideMap[activeDesktopTargetKey]
+    : undefined;
+  const activeTargetSupportsHiDpi = activeDesktopTargetKey
+    ? hostSupportsHiDpiMap[activeDesktopTargetKey]
     : undefined;
   const handleChangeHiDpiOverride = (enabled: boolean) => {
     if (!activeDesktopTargetKey) return;
@@ -1139,11 +1155,58 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     ? savedResPolicies[activeDesktopTargetKey] ?? null
     : null;
 
+  const syncAppliedDisplayStateForKey = useCallback(
+    (
+      key: string,
+      info: {
+        width: number;
+        height: number;
+        hiDpi: boolean;
+        supportsHiDpi?: boolean;
+      },
+      customResolutionActive = false
+    ) => {
+      if (!key) return;
+      setHiDpiOverrideMap((prev) =>
+        prev[key] === info.hiDpi ? prev : { ...prev, [key]: info.hiDpi }
+      );
+      if (typeof info.supportsHiDpi === "boolean") {
+        const sup = info.supportsHiDpi;
+        setHostSupportsHiDpiMap((prev) =>
+          prev[key] === sup ? prev : { ...prev, [key]: sup }
+        );
+      }
+      if (info.width > 0 && info.height > 0) {
+        const backingFactor = isMacTarget && info.hiDpi ? 2 : 1;
+        const minShort = Math.min(2160, Math.min(info.width, info.height) * backingFactor);
+        const savedPolicy = savedResPolicies[key] ?? null;
+        const hasCustomPolicy =
+          customResolutionActive || Boolean(savedPolicy && savedPolicy.kind !== "fit_window");
+        const nextPinned = info.hiDpi || hasCustomPolicy ? minShort : 0;
+        setSessionPinnedResShortMap((prev) =>
+          (prev[key] ?? 0) === nextPinned ? prev : { ...prev, [key]: nextPinned }
+        );
+      }
+    },
+    [isMacTarget, savedResPolicies]
+  );
+
+  const handleSyncAppliedDisplayState = (info: {
+    width: number;
+    height: number;
+    hiDpi: boolean;
+    supportsHiDpi?: boolean;
+  }) => {
+    syncAppliedDisplayStateForKey(activeDesktopTargetKey, info);
+  };
+
   // Clear session-only temporary resolution / fit-window overrides on disconnect so temporary
   // adjustments never leak into subsequent connections ("临时调整仅本次生效，下次连接不影响").
   useEffect(() => {
     if (!activeHost?.connected) {
       appliedConnEpochRef.current = "";
+      setHiDpiOverrideMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+      setHostSupportsHiDpiMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
       if (activeDesktopTargetKey) {
         autoHiDpiProbedRef.current.delete(activeDesktopTargetKey);
         setFitWindowMap((prev) =>
@@ -1172,6 +1235,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       !activeDesktopTargetKey ||
       !activeHost?.connected ||
       !activeTarget ||
+      activeTarget.id === "all" ||
+      activeTarget.id.trim().toLowerCase() === "desktop-all" ||
       !isTargetRunning ||
       reconnectStatus?.active ||
       handoffHold
@@ -1188,26 +1253,24 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     if (!policy) {
       return;
     }
-    if (typeof policy.hiDpi === "boolean") {
-      setHiDpiOverrideMap((prev) => ({ ...prev, [activeDesktopTargetKey]: policy.hiDpi! }));
+    if (policy.hiDpi === false) {
+      setHiDpiOverrideMap((prev) => ({ ...prev, [activeDesktopTargetKey]: false }));
     }
-    if (policy.hiDpi === false || shouldAutoApplyPolicyOnConnect(policy)) {
+    if (shouldAutoApplyPolicyOnConnect(policy) && policy.kind !== "fit_window") {
       autoHiDpiProbedRef.current.add(activeDesktopTargetKey);
-    }
-
-    if (policy.kind !== "fit_window" && policy.width > 0 && policy.height > 0) {
-      const backingFactor = isMacTarget && policy.hiDpi ? 2 : 1;
-      const minShort = Math.min(
-        2160,
-        Math.min(policy.width, policy.height) * backingFactor
-      );
-      setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: minShort }));
+    } else if (policy.kind !== "fit_window" && policy.width > 0 && policy.height > 0) {
+      const minShort = Math.min(2160, Math.min(policy.width, policy.height));
+      setSessionPinnedResShortMap((prev) => ({
+        ...prev,
+        [activeDesktopTargetKey]: Math.max(prev[activeDesktopTargetKey] ?? 0, minShort),
+      }));
     }
 
     if (!shouldAutoApplyPolicyOnConnect(policy)) {
       return;
     }
 
+    const targetKey = activeDesktopTargetKey;
     const hostId = activeHost.host_id;
     const targetId = activeTarget.id;
 
@@ -1251,6 +1314,21 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       )
       .then(({ detail, fresh }) => {
         if (cancelled) return;
+        const hiApplied =
+          fresh?.current_hi_dpi !== undefined
+            ? Boolean(fresh.current_hi_dpi)
+            : typeof detail === "string" && detail.includes("(HiDPI)");
+        const applied = fresh?.current ?? [policy.width, policy.height];
+        syncAppliedDisplayStateForKey(
+          targetKey,
+          {
+            width: applied[0],
+            height: applied[1],
+            hiDpi: hiApplied,
+            supportsHiDpi: fresh ? fresh.supports_hi_dpi !== false : undefined,
+          },
+          true
+        );
         if (
           isPermWire &&
           policy.legacyHostFallback &&
@@ -1264,7 +1342,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               kind: policy.kind,
               width: policy.width,
               height: policy.height,
-              hiDpi: policy.hiDpi,
+              hiDpi: typeof policy.hiDpi === "boolean" ? hiApplied : null,
             },
             hostAckPermanent: true,
           });
@@ -1290,34 +1368,34 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     handoffHold,
     streamReconnectNonce,
     savedResPolicies,
+    syncAppliedDisplayStateForKey,
     stageViewportState.scaleMode,
     onChangeStageScaleMode,
   ]);
 
-  // RustDesk-style automatic Retina HiDPI upgrade on connect:
-  // When connecting to a macOS display (or any virtual display) currently operating in `1x` Low-DPI
-  // where a matching `2x` Retina HiDPI mode exists at the exact same logical workspace resolution,
-  // engage `2x` Retina HiDPI automatically without disturbing window layout (restored on disconnect).
+  // Connect-time HiDPI capability probe & RustDesk-style automatic Retina HiDPI upgrade:
+  // - Always records `hostSupportsHiDpiMap[key] = info.supports_hi_dpi !== false`.
+  // - Pins `sessionPinnedResShortMap` for `2x` Retina pixels when `info.current_hi_dpi` is already active.
+  // - When connecting to a macOS display (or any virtual display) currently operating in `1x` Low-DPI
+  //   where a matching `2x` Retina HiDPI mode exists at the exact same logical workspace resolution,
+  //   engages `2x` Retina HiDPI automatically and verifies actual application.
   useEffect(() => {
     if (
       !activeDesktopTargetKey ||
       !activeHost?.connected ||
       !activeTarget ||
-      !isTargetRunning ||
-      activeHiDpiOverride === false ||
-      shouldAutoApplyPolicyOnConnect(activeSavedResPolicy) ||
-      activeSavedResPolicy?.hiDpi === false
+      activeTarget.id === "all" ||
+      activeTarget.id.trim().toLowerCase() === "desktop-all" ||
+      !isTargetRunning
     ) {
-      return;
-    }
-    const isVirtualTarget = Boolean(activeTarget.capabilities.desktop?.is_virtual);
-    if (!isMacTarget && !isVirtualTarget) {
       return;
     }
     if (autoHiDpiProbedRef.current.has(activeDesktopTargetKey)) {
       return;
     }
     autoHiDpiProbedRef.current.add(activeDesktopTargetKey);
+    const targetKey = activeDesktopTargetKey;
+    const isVirtualTarget = Boolean(activeTarget.capabilities.desktop?.is_virtual);
     const hostId = activeHost.host_id;
     const targetId = activeTarget.id;
     let cancelled = false;
@@ -1325,7 +1403,31 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       .listRemoteDisplayModes(hostId, targetId)
       .then((info) => {
         if (cancelled) return;
-        if (info.current_hi_dpi || info.supports_hi_dpi === false) {
+        const supportsHiDpi = info.supports_hi_dpi !== false;
+        setHostSupportsHiDpiMap((prev) => ({ ...prev, [targetKey]: supportsHiDpi }));
+        if (info.current_hi_dpi) {
+          setHiDpiOverrideMap((prev) =>
+            prev[targetKey] !== undefined ? prev : { ...prev, [targetKey]: true }
+          );
+          if (info.current[0] > 0 && info.current[1] > 0) {
+            const minShort = Math.min(
+              2160,
+              Math.min(info.current[0], info.current[1]) * (isMacTarget ? 2 : 1)
+            );
+            setSessionPinnedResShortMap((prev) => ({
+              ...prev,
+              [targetKey]: Math.max(prev[targetKey] ?? 0, minShort),
+            }));
+          }
+          return;
+        }
+        if (
+          !supportsHiDpi ||
+          (!isMacTarget && !isVirtualTarget) ||
+          activeHiDpiOverride === false ||
+          shouldAutoApplyPolicyOnConnect(activeSavedResPolicy) ||
+          activeSavedResPolicy?.hiDpi === false
+        ) {
           return;
         }
         const [cw, ch] = info.current;
@@ -1335,8 +1437,26 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         if (sameResHasHiDpi || isVirtualTarget) {
           return remoteApi
             .setRemoteDisplayResolution(hostId, targetId, cw, ch, true)
-            .then(() => {
+            .then((detail) =>
+              remoteApi
+                .listRemoteDisplayModes(hostId, targetId)
+                .catch(() => null)
+                .then((fresh) => ({ detail, fresh }))
+            )
+            .then(({ detail, fresh }) => {
               if (cancelled) return;
+              const hiApplied =
+                fresh?.current_hi_dpi !== undefined
+                  ? Boolean(fresh.current_hi_dpi)
+                  : typeof detail === "string" && detail.includes("(HiDPI)");
+              const applied = fresh?.current ?? [cw, ch];
+              syncAppliedDisplayStateForKey(targetKey, {
+                width: applied[0],
+                height: applied[1],
+                hiDpi: hiApplied,
+                supportsHiDpi: fresh ? fresh.supports_hi_dpi !== false : supportsHiDpi,
+              });
+              setDisplayModesRefreshNonce((n) => n + 1);
               void remoteApi.refreshHostTargets(hostId).catch(() => {});
               void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
             });
@@ -1356,6 +1476,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     isMacTarget,
     activeHiDpiOverride,
     activeSavedResPolicy,
+    syncAppliedDisplayStateForKey,
   ]);
 
   const fitWindowResolution = Boolean(
@@ -1464,8 +1585,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       let reqH: number;
       let fitHiDpiPref: boolean | null;
       if (isMacTarget) {
+        const targetSupportsHiDpi =
+          hostSupportsHiDpiMap[activeDesktopTargetKey] !== false ||
+          Boolean(activeTarget.capabilities.desktop?.is_virtual);
         const useMacHiDpi =
-          activeHiDpiOverride !== undefined ? activeHiDpiOverride : dpr > 1.35;
+          targetSupportsHiDpi &&
+          (activeHiDpiOverride !== undefined ? activeHiDpiOverride : dpr > 1.35);
         if (useMacHiDpi) {
           let targetW = Math.round(physW / 2) & ~1;
           let targetH = Math.round(physH / 2) & ~1;
@@ -1521,8 +1646,27 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       );
       void remoteApi
         .setRemoteDisplayResolution(hostId, targetId, reqW, reqH, fitHiDpiPref, fitPermanent)
-        .then(() => {
+        .then((detail) => {
           if (cancelled) return;
+          if (
+            isMacTarget &&
+            fitHiDpiPref === true &&
+            activeTargetSupportsHiDpi === undefined &&
+            typeof detail === "string" &&
+            !detail.includes("(HiDPI)")
+          ) {
+            void remoteApi
+              .listRemoteDisplayModes(hostId, targetId)
+              .then((fresh) => {
+                if (!cancelled && fresh.supports_hi_dpi === false) {
+                  setHostSupportsHiDpiMap((prev) => ({
+                    ...prev,
+                    [activeDesktopTargetKey]: false,
+                  }));
+                }
+              })
+              .catch(() => {});
+          }
           void remoteApi.refreshHostTargets(hostId).catch(() => {});
           void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
         })
@@ -1575,10 +1719,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     fitWindowResolution,
     fitWindowPermanentMap,
     activeDesktopSessionKey,
+    activeDesktopTargetKey,
     activeHiDpiOverride,
+    activeTargetSupportsHiDpi,
+    hostSupportsHiDpiMap,
     activeHost?.host_id,
     activeHost?.connected,
     activeTarget?.id,
+    activeTarget?.capabilities.desktop?.is_virtual,
     isTargetRunning,
     isMacTarget,
     isFullscreen,
@@ -1588,7 +1736,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     stageWrapRef,
   ]);
 
-  const canChangeResolution = isDesktopTarget;
+  const canChangeResolution = Boolean(
+    isDesktopTarget &&
+      activeTarget &&
+      activeTarget.id !== "all" &&
+      activeTarget.id.trim().toLowerCase() !== "desktop-all"
+  );
   const isOneToOneFullscreen = Boolean(
     isFullscreen &&
       (oneToOneFullscreenActive ||
@@ -2086,9 +2239,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
 
       if (spec.kind === "restore") {
-        if (activeDesktopTargetKey) {
-          setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: 0 }));
-        }
         await remoteApi.setRemoteDisplayResolution(
           hostId,
           targetId,
@@ -2105,10 +2255,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           hostAckPermanent: true,
         });
         const fresh = await remoteApi.listRemoteDisplayModes(hostId, targetId).catch(() => null);
+        const applied = fresh?.current ?? activeTarget.resolution;
+        const restoredHiDpi = Boolean(fresh?.current_hi_dpi);
+        if (activeDesktopTargetKey) {
+          setHiDpiOverrideMap((prev) => ({
+            ...prev,
+            [activeDesktopTargetKey]: restoredHiDpi,
+          }));
+          if (typeof fresh?.supports_hi_dpi === "boolean") {
+            const sup = fresh.supports_hi_dpi;
+            setHostSupportsHiDpiMap((prev) => ({
+              ...prev,
+              [activeDesktopTargetKey]: sup,
+            }));
+          }
+          const restoredPinned =
+            restoredHiDpi && applied[0] > 0 && applied[1] > 0
+              ? Math.min(2160, Math.min(applied[0], applied[1]) * (isMacTarget ? 2 : 1))
+              : 0;
+          setSessionPinnedResShortMap((prev) => ({
+            ...prev,
+            [activeDesktopTargetKey]: restoredPinned,
+          }));
+        }
         setDisplayModesRefreshNonce((n) => n + 1);
         void remoteApi.refreshHostTargets(hostId).catch(() => {});
         void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
-        const applied = fresh?.current ?? activeTarget.resolution;
         onShowToast?.(
           scope !== "temporary" && activeSavedResPolicy
             ? t("stage.resScopeToastRuleCleared")
@@ -2121,23 +2293,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
 
       if (spec.kind === "match_mobile") {
-        if (isMacTarget) {
-          handleChangeHiDpiOverride(true);
-        }
         setMobileNative1To1Forced(false);
         if (onApplyMobileViewportPan) {
           onApplyMobileViewportPan({ zoom: 1, panX: 0, panY: 0 }, true);
         } else {
           onResetViewport?.();
         }
-      } else if (typeof spec.hiDpi === "boolean") {
-        handleChangeHiDpiOverride(spec.hiDpi);
-      }
-
-      if (activeDesktopTargetKey && spec.width > 0 && spec.height > 0) {
-        const backingFactor = isMacTarget && spec.hiDpi ? 2 : 1;
-        const minShort = Math.min(2160, Math.min(spec.width, spec.height) * backingFactor);
-        setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: minShort }));
       }
 
       const detail = await remoteApi.setRemoteDisplayResolution(
@@ -2149,6 +2310,26 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         wirePermanent
       );
       const fresh = await remoteApi.listRemoteDisplayModes(hostId, targetId).catch(() => null);
+      const hiApplied =
+        fresh?.current_hi_dpi !== undefined
+          ? Boolean(fresh.current_hi_dpi)
+          : typeof detail === "string" && detail.includes("(HiDPI)");
+      const applied = fresh?.current ?? [spec.width, spec.height];
+      handleSyncAppliedDisplayState({
+        width: applied[0],
+        height: applied[1],
+        hiDpi: hiApplied,
+        supportsHiDpi: fresh?.supports_hi_dpi,
+      });
+      if (activeDesktopTargetKey && applied[0] > 0 && applied[1] > 0) {
+        const backingFactor = isMacTarget && hiApplied ? 2 : 1;
+        const minShort = Math.min(2160, Math.min(applied[0], applied[1]) * backingFactor);
+        setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: minShort }));
+      }
+      const verifiedSpec: DisplayResolutionRequestSpec = {
+        ...spec,
+        hiDpi: typeof spec.hiDpi === "boolean" ? hiApplied : null,
+      };
       const ackPerm = wirePermanent
         ? didHostAckPermanentResolution(detail, fresh?.original ?? null, fresh?.current ?? null)
         : undefined;
@@ -2156,17 +2337,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         hostId,
         targetId,
         scope,
-        spec,
+        spec: verifiedSpec,
         hostAckPermanent: ackPerm,
       });
       setDisplayModesRefreshNonce((n) => n + 1);
       void remoteApi.refreshHostTargets(hostId).catch(() => {});
       void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
 
-      const applied = fresh?.current ?? [spec.width, spec.height];
-      const hiApplied = fresh?.current_hi_dpi ?? Boolean(spec.hiDpi);
       const resLabel =
-        spec.kind === "match_mobile" && isMacTarget
+        spec.kind === "match_mobile" && isMacTarget && hiApplied
           ? `${applied[0] * 2}×${applied[1] * 2} (HiDPI)`
           : `${applied[0]}×${applied[1]}${hiApplied ? " (HiDPI)" : ""}`;
       onShowToast?.(
@@ -2219,19 +2398,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const handleMatchMobileScreenResolution = async () => {
     if (!isDesktopTarget || !activeHost?.connected || !activeTarget) return;
     const { physLong, physShort } = mobileMatchedPhysDims;
-    const reqW = isMacTarget
+    const macUseHiDpi =
+      isMacTarget &&
+      (hostSupportsHiDpiMap[activeDesktopTargetKey] !== false ||
+        Boolean(activeTarget.capabilities.desktop?.is_virtual));
+    const reqW = macUseHiDpi
       ? Math.min(3840, Math.max(800, Math.round(physLong / 2) & ~1))
       : Math.min(4096, Math.max(800, physLong));
-    const reqH = isMacTarget
+    const reqH = macUseHiDpi
       ? Math.min(2400, Math.max(600, Math.round(physShort / 2) & ~1))
       : Math.min(2560, Math.max(600, physShort));
-    const reqHiDpi = isMacTarget ? true : null;
+    const reqHiDpi = macUseHiDpi ? true : null;
     handleRequestDisplayResolution({
       kind: "match_mobile",
       width: reqW,
       height: reqH,
       hiDpi: reqHiDpi,
-      displayLabel: isMacTarget ? `${reqW * 2}×${reqH * 2} (HiDPI)` : `${reqW}×${reqH}`,
+      displayLabel: macUseHiDpi ? `${reqW * 2}×${reqH * 2} (HiDPI)` : `${reqW}×${reqH}`,
     });
   };
 
@@ -2502,6 +2685,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
           hiDpiOverride={activeHiDpiOverride}
           onChangeHiDpiOverride={handleChangeHiDpiOverride}
+          onSyncAppliedDisplayState={handleSyncAppliedDisplayState}
           savedDisplayResPolicy={activeSavedResPolicy}
           displayModesRefreshNonce={displayModesRefreshNonce}
           onRequestDisplayResolution={handleRequestDisplayResolution}
@@ -4065,20 +4249,29 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   </div>
                 )}
 
-                {/* Remote Clipboard Large / Manual File Banner */}
+                {/* Remote Clipboard Large / Entry File Banner */}
                 {pendingRemoteClipboardBanner && (
                   <div
                     className="kr-stage-clipboard-banner kr-kuku-floating-ctl"
                     onPointerDown={(e) => e.stopPropagation()}
                   >
                     <span className="kr-stage-clipboard-text">
-                      {t("stage.remoteClipboardBanner", {
-                        count: pendingRemoteClipboardBanner.files.length,
-                        sizeMb: (
-                          pendingRemoteClipboardBanner.totalBytes /
-                          (1024 * 1024)
-                        ).toFixed(1),
-                      })}
+                      {pendingRemoteClipboardBanner.ageLabel
+                        ? t("stage.remoteClipboardBannerAge", {
+                            age: pendingRemoteClipboardBanner.ageLabel,
+                            count: pendingRemoteClipboardBanner.files.length,
+                            sizeMb: (
+                              pendingRemoteClipboardBanner.totalBytes /
+                              (1024 * 1024)
+                            ).toFixed(1),
+                          })
+                        : t("stage.remoteClipboardBanner", {
+                            count: pendingRemoteClipboardBanner.files.length,
+                            sizeMb: (
+                              pendingRemoteClipboardBanner.totalBytes /
+                              (1024 * 1024)
+                            ).toFixed(1),
+                          })}
                     </span>
                     <button
                       type="button"
@@ -4093,6 +4286,49 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       className="kr-stage-pill-close"
                       aria-label={t("common.close")}
                       onClick={() => onDismissRemoteClipboardBanner?.()}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                {/* Local Clipboard Entry File Banner (Smart Clipboard anti-traffic-drain prompt) */}
+                {!pendingRemoteClipboardBanner && pendingLocalClipboardBanner && (
+                  <div
+                    className="kr-stage-clipboard-banner kr-kuku-floating-ctl"
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    <span className="kr-stage-clipboard-text">
+                      {pendingLocalClipboardBanner.ageLabel
+                        ? t("stage.localClipboardBannerAge", {
+                            age: pendingLocalClipboardBanner.ageLabel,
+                            count: pendingLocalClipboardBanner.files.length,
+                            sizeMb: (
+                              pendingLocalClipboardBanner.totalBytes /
+                              (1024 * 1024)
+                            ).toFixed(1),
+                          })
+                        : t("stage.localClipboardBanner", {
+                            count: pendingLocalClipboardBanner.files.length,
+                            sizeMb: (
+                              pendingLocalClipboardBanner.totalBytes /
+                              (1024 * 1024)
+                            ).toFixed(1),
+                          })}
+                    </span>
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
+                      onClick={() => onConfirmSyncLocalClipboard?.()}
+                    >
+                      {t("stage.localClipboardSyncBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-stage-pill-close"
+                      aria-label={t("common.close")}
+                      onClick={() => onDismissLocalClipboardBanner?.()}
                     >
                       ×
                     </button>
@@ -4893,6 +5129,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleHostCursorHidden={onToggleHostCursorHidden}
                     hiDpiOverride={activeHiDpiOverride}
                     onChangeHiDpiOverride={handleChangeHiDpiOverride}
+                    onSyncAppliedDisplayState={handleSyncAppliedDisplayState}
                     savedDisplayResPolicy={activeSavedResPolicy}
                     displayModesRefreshNonce={displayModesRefreshNonce}
                     onRequestDisplayResolution={handleRequestDisplayResolution}

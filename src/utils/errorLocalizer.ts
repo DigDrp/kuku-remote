@@ -176,6 +176,22 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   ) {
     return t("stage.errVirtualDisplayFailed");
   }
+  if (raw.includes("HIDPI_UNSUPPORTED_RDP")) {
+    return t("stage.errHiDpiUnsupportedRdp");
+  }
+  if (
+    raw.includes("HIDPI_UNSUPPORTED") ||
+    raw.includes("HIDPI_MODE_UNSUPPORTED") ||
+    raw.includes("DISPLAY_HIDPI_UNSUPPORTED")
+  ) {
+    return t("stage.errHiDpiUnsupported");
+  }
+  if (raw.includes("HIDPI_MODE_UNAVAILABLE")) {
+    return t("stage.errHiDpiModeUnavailable");
+  }
+  if (raw.includes("COMBINED_DESKTOP_FIXED_TOPOLOGY")) {
+    return t("stage.errCombinedDesktopFixedTopology");
+  }
   if (/set_display_resolution_failed|display_modes_failed/i.test(raw)) {
     return t("errors.displayResolutionFailed");
   }

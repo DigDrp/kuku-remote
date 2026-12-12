@@ -158,6 +158,8 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                     files,
                     kind,
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 }) => {
                     let resolved_kind = kind
                         .filter(|k| !k.trim().is_empty())
@@ -179,6 +181,8 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                             "text": text,
                             "files": files,
                             "seq": seq,
+                            "updated_at_ms": updated_at_ms,
+                            "age_ms": age_ms,
                         }),
                     );
                 }
@@ -187,6 +191,15 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                         evict_kicked_remote_hosts(&st, &app_handle);
                     }
                     break;
+                }
+                Ok(kuku_proto::KrpRpcMessage::TargetsSnapshot { targets }) => {
+                    let _ = app_handle.emit(
+                        "remote-host-targets-updated",
+                        serde_json::json!({
+                            "host_id": hid,
+                            "targets": targets,
+                        }),
+                    );
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -642,6 +655,7 @@ async fn sign_in_pioneer_account_inner(
                 }
             },
             targets,
+            ext: kuku_proto::KrpExtBag::new(),
         };
         let handle = spawn_cloud_mesh_agent(
             url.clone(),
@@ -821,6 +835,7 @@ pub(crate) fn activate_logged_in_session(
                     }
                 },
                 targets,
+                ext: kuku_proto::KrpExtBag::new(),
             };
             let handle = spawn_cloud_mesh_agent(
                 url.clone(),
@@ -3226,84 +3241,336 @@ pub async fn reconnect_host_via_relay(
     Box::pin(reconnect_host_via_relay_inner(host_id, security_pin, state, app)).await
 }
 
+const DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+fn blackholed_direct_hosts_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn mark_direct_p2p_media_blackholed(host_id: &str) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let until = std::time::Instant::now() + DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN;
+    if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
+        g.insert(clean.to_owned(), until);
+    }
+}
+
+fn is_direct_p2p_media_blackholed(host_id: &str) -> bool {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
+        g.retain(|_, &mut until| now < until);
+        return g.get(clean).is_some_and(|&until| now < until);
+    }
+    false
+}
+
 async fn reconnect_host_via_relay_inner(
     host_id: String,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    let pin_opt = security_pin
-        .filter(|s| !s.trim().is_empty())
+    let clean_hid = host_id.trim().to_owned();
+    if clean_hid.is_empty() {
+        return Err("host_id cannot be empty".into());
+    }
+    if clean_hid == state.device_id {
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    let conn_lock = state.connect_lock_for(&clean_hid);
+    let _conn_guard = conn_lock.lock().await;
+
+    ensure_active_cloud_lease_synced(&state);
+    let lease_opt = state.lookup_authorized_session_lease(&clean_hid);
+    let mut pin_opt = security_pin
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| lease_opt.as_ref().and_then(|l| state.unseal_lease_pin(l)))
         .or_else(|| {
-            state
-                .bookmarks
-                .read()
-                .ok()
-                .and_then(|bms| bms.iter().find(|b| b.host_id == host_id).and_then(|b| b.security_pin.clone()))
+            state.bookmarks.read().ok().and_then(|bms| {
+                bms.iter()
+                    .find(|b| b.host_id == clean_hid)
+                    .and_then(|b| b.security_pin.clone())
+            })
         });
 
-    // Strict Direct-P2P Cost Protection Policy:
-    // Whenever Direct P2P (physical NIC or virtual NIC) is active, manually switching to paid
-    // Official Relay is strictly forbidden! Only a user-owned Private Self-Hosted Relay is allowed.
-    if let Ok(map) = state.clients.lock()
-        && let Some(existing) = map.get(&host_id)
-            && existing.is_connected() && existing.transport_kind == TransportPathKind::DirectP2p {
-                let has_private_sh = state
-                    .standby_sh_config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| load_standby_self_hosted(&state.data_dir))
-                    .is_some();
-                if !has_private_sh {
-                    return Err("当前已建立 P2P 高速直连通道，系统禁止手动切换至官方中继".into());
-                }
-            }
-
-    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
-    ensure_active_cloud_lease_synced(&state);
-
-    // Only allow manual switching to Customer's own Private Self-Hosted Relay (never force paid Official Relay)
     let cfg_opt = state
         .standby_sh_config
         .read()
         .ok()
         .and_then(|g| g.clone())
         .or_else(|| load_standby_self_hosted(&state.data_dir));
-    if let Some(cfg) = cfg_opt {
-        let peer_code = kuku_proto::derive_peer_code(&host_id);
-        let client = connect_self_hosted_room_relay_only(
-            &cfg.ws_url,
-            &peer_code,
-            cfg.access_token.as_deref(),
-            &local_client_name,
-            current_os_label(),
-            pin_opt,
-        )
-        .await?;
-        let existing_for_clone = state
-            .clients
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&client.host_id).cloned())
-            .filter(|c| c.is_connected());
-        if let Some(ref prev_cli) = existing_for_clone {
-            client.clone_stream_state_from(prev_cli).await;
+    let saved_sh_nodes = load_self_hosted_relays(&state.data_dir);
+    let has_private_sh = cfg_opt.is_some() || !saved_sh_nodes.is_empty();
+
+    // Strict Direct-P2P Cost Protection Policy:
+    // Whenever Direct P2P (physical NIC or virtual NIC) is active AND has actually delivered a
+    // decodable video frame, manually switching to paid Official Relay is strictly forbidden
+    // (only user-owned Private Self-Hosted Relay is allowed). However, when `DirectP2p` connected
+    // control Ping yet delivered `0` decodable video frames (`!has_decodable_initial_frame()`,
+    // e.g. MTU/TUN media blackhole), automatic/user failover to Official/Contributed/Self-Hosted
+    // Relay MUST proceed!
+    let mut is_healthy_direct_p2p = false;
+    let mut is_zero_frame_direct_blackhole = false;
+    if let Ok(map) = state.clients.lock()
+        && let Some(existing) = map.get(&clean_hid)
+        && existing.is_connected()
+        && existing.transport_kind == TransportPathKind::DirectP2p
+    {
+        if existing.frames.has_decodable_initial_frame() {
+            is_healthy_direct_p2p = true;
+            if !has_private_sh {
+                if let Some(ref mut p) = pin_opt {
+                    kuku_remote::zeroize_string(p);
+                }
+                return Err("当前已建立 P2P 高速直连通道，系统禁止手动切换至官方中继".into());
+            }
+        } else {
+            is_zero_frame_direct_blackhole = true;
         }
-        let view = build_connected_host_view(
-            &client,
-            client.addr.clone(),
-            client.is_connected(),
-            TransportPathKind::SelfHostedRelay,
-            client.cached_policy(),
-        );
-        state.record_authorized_session_lease(&client, None, None, Some(peer_code), None);
-        state.clear_silent_upgrade_backoff(&client.host_id);
-        install_connected_client(&state, &app, &client);
-        return Ok(view);
+    }
+    if is_zero_frame_direct_blackhole {
+        mark_direct_p2p_media_blackholed(&clean_hid);
     }
 
-    Err("系统优先使用 P2P 直连通道，不支持手动强制切换至官方中继".into())
+    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+    let peer_code = kuku_proto::derive_peer_code(&clean_hid);
+    let mut last_sh_err: Option<String> = None;
+
+    // 1. Try Private Self-Hosted Relay first (standby config or saved self-hosted relay nodes).
+    let mut sh_candidates: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(cfg) = cfg_opt {
+        sh_candidates.push((cfg.ws_url, cfg.access_token));
+    }
+    for node in saved_sh_nodes {
+        if !sh_candidates.iter().any(|(u, _)| u == &node.ws_url) {
+            sh_candidates.push((node.ws_url, node.access_token));
+        }
+    }
+    for (ws_url, access_tok) in sh_candidates {
+        match connect_self_hosted_room_relay_only(
+            &ws_url,
+            &peer_code,
+            access_tok.as_deref(),
+            &local_client_name,
+            current_os_label(),
+            pin_opt.clone(),
+        )
+        .await
+        {
+            Ok(client) => {
+                if client.host_id != clean_hid {
+                    client.disconnect();
+                    last_sh_err = Some(format!(
+                        "self-hosted relay host mismatch: expected '{clean_hid}', got '{}'",
+                        client.host_id
+                    ));
+                    continue;
+                }
+                mark_direct_p2p_media_blackholed(&client.host_id);
+                let existing_for_clone = state
+                    .clients
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&client.host_id).cloned())
+                    .filter(|c| c.is_connected());
+                if let Some(ref prev_cli) = existing_for_clone {
+                    client.clone_stream_state_from(prev_cli).await;
+                }
+                let view = build_connected_host_view(
+                    &client,
+                    client.addr.clone(),
+                    client.is_connected(),
+                    TransportPathKind::SelfHostedRelay,
+                    client.cached_policy(),
+                );
+                state.record_authorized_session_lease(
+                    &client,
+                    None,
+                    lease_opt.as_ref().and_then(|l| l.mesh_node.clone()),
+                    Some(peer_code),
+                    pin_opt.as_deref(),
+                );
+                if let Some(ref mut p) = pin_opt {
+                    kuku_remote::zeroize_string(p);
+                }
+                state.clear_silent_upgrade_backoff(&client.host_id);
+                install_connected_client(&state, &app, &client);
+                return Ok(view);
+            }
+            Err(err) => {
+                last_sh_err = Some(err);
+            }
+        }
+    }
+
+    if is_healthy_direct_p2p {
+        if let Some(ref mut p) = pin_opt {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(last_sh_err.unwrap_or_else(|| {
+            "系统优先使用 P2P 直连通道，不支持手动强制切换至官方中继".into()
+        }));
+    }
+
+    // 2. Official / Community-Contributed Cloud Relay failover when no private Self-Hosted Relay
+    //    connected and the session is not blocked by healthy Direct-P2P Cost Protection.
+    let (url_opt, token_opt, uid_opt) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
+    if let (Some(url), Some(tok)) = (
+        url_opt.filter(|s| !s.trim().is_empty()),
+        token_opt.filter(|s| !s.trim().is_empty()),
+    ) {
+        let cloud = CloudClient::new(&url);
+        let mut rtts = kuku_remote::cloud::peek_or_warm_official_relay_rtts(&cloud, &tok);
+        if rtts.is_empty() {
+            rtts = tokio::time::timeout(
+                std::time::Duration::from_millis(450),
+                kuku_remote::cloud::probe_official_relay_rtts(&cloud, &tok),
+            )
+            .await
+            .unwrap_or_default();
+        }
+        let mut exclude_ids: Vec<String> = Vec::new();
+        let mut next_standby_hint: Option<String> = None;
+        let mut last_relay_err = String::new();
+        for _attempt in 0..2u8 {
+            let ticket = match cloud
+                .open_relay_session_smart_with_controller(
+                    &tok,
+                    Some(&state.device_id),
+                    Some(&local_client_name),
+                    Some(current_os_label()),
+                    &clean_hid,
+                    next_standby_hint.as_deref(),
+                    &rtts,
+                    &exclude_ids,
+                )
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    last_relay_err = err;
+                    break;
+                }
+            };
+            if !ticket.standby_candidates.is_empty() {
+                next_standby_hint = ticket
+                    .standby_candidates
+                    .iter()
+                    .find(|cand| !exclude_ids.contains(&cand.node_id))
+                    .map(|cand| cand.node_id.clone());
+                kuku_remote::cloud::cache_standby_official_relay_candidates(
+                    cloud.base_url(),
+                    ticket.standby_candidates.clone(),
+                );
+            } else {
+                next_standby_hint = None;
+            }
+            let ctrl_ws_url = ticket.controller_ws_url();
+            match KrpRemoteClient::connect_via_relay_with_account(
+                &ctrl_ws_url,
+                TransportPathKind::OfficialRelay,
+                &local_client_name,
+                current_os_label(),
+                pin_opt.clone(),
+                Some(tok.clone()),
+                uid_opt.clone(),
+            )
+            .await
+            {
+                Ok(client) => {
+                    if client.host_id != clean_hid {
+                        client.disconnect();
+                        if let Some(ref mut p) = pin_opt {
+                            kuku_remote::zeroize_string(p);
+                        }
+                        return Err(format!(
+                            "relay host mismatch: expected '{clean_hid}', got '{}'",
+                            client.host_id
+                        ));
+                    }
+                    mark_direct_p2p_media_blackholed(&client.host_id);
+                    let existing_for_clone = state
+                        .clients
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&client.host_id).cloned())
+                        .filter(|c| c.is_connected());
+                    if let Some(ref prev_cli) = existing_for_clone {
+                        client.clone_stream_state_from(prev_cli).await;
+                    }
+                    let view = build_connected_host_view(
+                        &client,
+                        client.addr.clone(),
+                        client.is_connected(),
+                        client.transport_kind,
+                        ticket.policy,
+                    );
+                    state.record_authorized_session_lease(
+                        &client,
+                        None,
+                        lease_opt.as_ref().and_then(|l| l.mesh_node.clone()),
+                        lease_opt
+                            .as_ref()
+                            .and_then(|l| l.peer_code.clone())
+                            .or(Some(peer_code)),
+                        pin_opt.as_deref(),
+                    );
+                    if let Some(ref mut p) = pin_opt {
+                        kuku_remote::zeroize_string(p);
+                    }
+                    state.clear_silent_upgrade_backoff(&client.host_id);
+                    install_connected_client(&state, &app, &client);
+                    return Ok(view);
+                }
+                Err(err) => {
+                    last_relay_err = err;
+                    if let Some(failed_id) = ticket.relay_node_id {
+                        exclude_ids.push(failed_id);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(ref mut p) = pin_opt {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(if !last_relay_err.is_empty() {
+            last_relay_err
+        } else {
+            last_sh_err.unwrap_or_else(|| "切换至中继连接失败".into())
+        });
+    }
+
+    if let Some(ref mut p) = pin_opt {
+        kuku_remote::zeroize_string(p);
+    }
+    Err(last_sh_err.unwrap_or_else(|| {
+        "当前未登录酷酷云且未配置自建中继节点，无法切换至安全中继".into()
+    }))
 }
 
 fn is_private_lan_endpoint_str(addr: &str) -> bool {
@@ -3584,7 +3851,18 @@ async fn try_silent_upgrade_connection_inner(
                 .await
             {
                 if lan_client.host_id == clean_hid {
+                    let require_initial_frame = existing.is_stream_subscribed()
+                        || existing.frames.has_decodable_initial_frame();
                     lan_client.clone_stream_state_from(&existing).await;
+                    if require_initial_frame
+                        && !lan_client
+                            .wait_for_initial_video_frame(std::time::Duration::from_millis(950))
+                            .await
+                    {
+                        lan_client.disconnect();
+                        maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
+                        return Ok(None);
+                    }
                     let view = build_connected_host_view(
                         &lan_client,
                         lan_client.addr.clone(),
@@ -3631,6 +3909,10 @@ async fn try_silent_upgrade_connection_inner(
     // Case B: Currently on Official Cloud Relay or Self-Hosted Relay -> silently probe LAN + WAN P2P
     // under strict per-host exponential backoff (`8s -> 20s -> 45s -> 120s -> 300s` cap) so blocked
     // NAT/firewall environments never experience 5-second HTTPS/UDP/smart_connect storms!
+    if is_direct_p2p_media_blackholed(clean_hid) {
+        maybe_rebind_udp_throttled(&state, clean_hid, &existing, false);
+        return Ok(None);
+    }
     let now = std::time::Instant::now();
     if did_nic_change {
         if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
@@ -3735,6 +4017,7 @@ async fn try_silent_upgrade_connection_inner(
         requires_pin: pin_opt.is_some(),
         targets: existing.cached_targets(),
         last_seen_ms: 0,
+        ext: kuku_proto::KrpExtBag::new(),
     });
 
     let sh_for_punch = standby_sh
@@ -3766,14 +4049,27 @@ async fn try_silent_upgrade_connection_inner(
         return Ok(None);
     };
 
-    if direct_client.host_id != clean_hid {
+    if direct_client.host_id != clean_hid || is_direct_p2p_media_blackholed(clean_hid) {
         direct_client.disconnect();
         record_silent_upgrade_failure(&state, clean_hid);
         return Ok(None);
     }
 
-    // Pre-subscribe stream & warm first IDR keyframe BEFORE cutting over so the viewer experiences 0ms drop!
+    let require_initial_frame =
+        existing.is_stream_subscribed() || existing.frames.has_decodable_initial_frame();
+    // Pre-subscribe stream & verify a real decodable initial IDR/video frame arrives BEFORE cutting
+    // over so media-blackholed Direct-P2P paths never kill a working Relay stream!
     direct_client.clone_stream_state_from(&existing).await;
+    if require_initial_frame
+        && !direct_client
+            .wait_for_initial_video_frame(std::time::Duration::from_millis(950))
+            .await
+    {
+        mark_direct_p2p_media_blackholed(clean_hid);
+        direct_client.disconnect();
+        record_silent_upgrade_failure(&state, clean_hid);
+        return Ok(None);
+    }
 
     let view = build_connected_host_view(
         &direct_client,
@@ -4209,6 +4505,7 @@ async fn handoff_reconnect_host_inner(
                         .map(|c| c.cached_targets())
                         .unwrap_or_default(),
                     last_seen_ms: 0,
+                    ext: kuku_proto::KrpExtBag::new(),
                 });
             resolved_node_opt = Some(probe_node.clone());
             match core_smart_connect(
@@ -4393,7 +4690,13 @@ pub fn poll_remote_frame(
     state: State<'_, RemoteAppState>,
 ) -> tauri::ipc::Response {
     let bytes = get_client(&state, &host_id)
-        .map(|c| c.frames.encode_live_packet(last_seq))
+        .map(|c| {
+            let (pkt, needs_kf) = c.frames.encode_live_packet_with_pli(last_seq);
+            if needs_kf && c.is_stream_subscribed() {
+                let _ = c.request_keyframe();
+            }
+            pkt
+        })
         .unwrap_or_default();
     tauri::ipc::Response::new(bytes)
 }
@@ -4861,6 +5164,8 @@ pub struct RemoteSessionLiveMeta {
     pub session_state: String,
     #[serde(default)]
     pub targets_hash: u64,
+    #[serde(default)]
+    pub latest_frame_seq: u64,
 }
 
 fn compute_targets_topology_hash(targets: &[RemoteTargetSummary]) -> u64 {
@@ -4902,6 +5207,11 @@ pub fn poll_remote_live_meta(
     let clip = client.pushed_clipboard_since(since_clipboard_seq);
     let telem = client.pipeline_telemetry();
     let targets_hash = compute_targets_topology_hash(&client.cached_targets());
+    let latest_frame_seq = if client.frames.has_decodable_initial_frame() {
+        u64::from(client.frames.latest_seq().unwrap_or(0))
+    } else {
+        0
+    };
     let session_state = if telem.degraded {
         "degraded"
     } else if telem.still_mode {
@@ -4929,6 +5239,7 @@ pub fn poll_remote_live_meta(
         quality_tier: telem.quality_tier,
         session_state: session_state.to_owned(),
         targets_hash,
+        latest_frame_seq,
     })
 }
 
@@ -5036,6 +5347,10 @@ pub struct RemoteClipboardBundleDto {
     pub text: String,
     pub files: Vec<RemoteClipboardFileDto>,
     pub seq: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub age_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -5315,6 +5630,8 @@ pub async fn get_remote_clipboard_bundle(
                 })
                 .collect(),
             seq: bundle.seq,
+            updated_at_ms: bundle.updated_at_ms,
+            age_ms: bundle.age_ms,
         })
     })
     .await
@@ -7185,6 +7502,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         wan_addrs: Vec::new(),
         requires_pin,
         targets,
+        ext: kuku_proto::KrpExtBag::new(),
     };
     let fast_initial_register = state
         .startup_handoff_armed
@@ -7948,6 +8266,84 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
     }
 }
 
+#[cfg(target_os = "android")]
+fn android_read_system_clipboard_snapshot(app: &AppHandle) -> Result<(String, u64, u64), String> {
+    #[cfg(feature = "role-agent")]
+    {
+        use tauri::Manager;
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                "getSystemClipboard",
+                serde_json::json!({}),
+            )
+            && let Some(txt) = res.get("text").and_then(|v| v.as_str())
+        {
+            let seq = res.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let updated_at_ms = res
+                .get("updatedAtMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return Ok((txt.to_owned(), seq, updated_at_ms));
+        }
+    }
+    #[cfg(feature = "role-controller")]
+    {
+        use tauri::Manager;
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                "getSystemClipboard",
+                serde_json::json!({}),
+            )
+            && let Some(txt) = res.get("text").and_then(|v| v.as_str())
+        {
+            let seq = res.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let updated_at_ms = res
+                .get("updatedAtMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return Ok((txt.to_owned(), seq, updated_at_ms));
+        }
+    }
+    let _ = app;
+    Err("clipboard_fallback".into())
+}
+
+#[cfg(target_os = "android")]
+fn android_write_system_clipboard_text(app: &AppHandle, text: &str) -> Result<(), String> {
+    #[cfg(feature = "role-agent")]
+    {
+        use tauri::Manager;
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>(
+                    "setSystemClipboard",
+                    serde_json::json!({ "text": text }),
+                )
+                .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "role-controller")]
+    {
+        use tauri::Manager;
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>(
+                    "setSystemClipboard",
+                    serde_json::json!({ "text": text }),
+                )
+                .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let _ = (app, text);
+    Err("clipboard_fallback".into())
+}
+
 #[tauri::command]
 pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String> {
     #[cfg(target_os = "ios")]
@@ -7973,21 +8369,7 @@ pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String>
     }
     #[cfg(target_os = "android")]
     {
-        let _ = app;
-        #[cfg(feature = "role-agent")]
-        {
-            use tauri::Manager;
-            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
-                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
-                    "getSystemClipboard",
-                    serde_json::json!({}),
-                )
-                && let Some(txt) = res.get("text").and_then(|v| v.as_str())
-            {
-                return Ok(txt.to_owned());
-            }
-        }
-        Err("clipboard_fallback".into())
+        android_read_system_clipboard_snapshot(&app).map(|(txt, _, _)| txt)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
@@ -8012,20 +8394,90 @@ pub async fn read_local_clipboard_bundle(
                 .await
                 .map_err(|e| e.to_string())??
         };
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(target_os = "android")]
         let bundle = {
-            let text = read_local_clipboard_text(app).await?;
+            let (text, seq, updated_at_ms) = android_read_system_clipboard_snapshot(&app)?;
             let kind = if text.is_empty() {
                 "empty".to_owned()
             } else {
                 "text".to_owned()
             };
+            let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
             crate::desktop_host::LocalClipboardBundle {
                 kind,
                 text,
                 files: Vec::new(),
-                seq: 0,
+                seq,
+                updated_at_ms,
+                age_ms,
             }
+        };
+        #[cfg(target_os = "ios")]
+        let bundle = {
+            let _ = app;
+            let skip_stale_unprompted = should_suppress;
+            tokio::task::spawn_blocking(move || {
+                unsafe extern "C" {
+                    fn kuku_ios_get_clipboard_meta(
+                        out_seq: *mut u64,
+                        out_updated_at_ms: *mut u64,
+                        out_has_strings: *mut i32,
+                        out_is_cached: *mut i32,
+                    );
+                    fn kuku_ios_get_clipboard() -> *mut std::ffi::c_char;
+                    fn kuku_ios_free_str(ptr: *mut std::ffi::c_char);
+                }
+                let mut seq = 0u64;
+                let mut updated_at_ms = 0u64;
+                let mut has_strings = 0i32;
+                let mut is_cached = 0i32;
+                unsafe {
+                    kuku_ios_get_clipboard_meta(
+                        &mut seq,
+                        &mut updated_at_ms,
+                        &mut has_strings,
+                        &mut is_cached,
+                    );
+                }
+                if has_strings == 0 || (skip_stale_unprompted && updated_at_ms == 0 && is_cached == 0)
+                {
+                    let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
+                    return Ok::<_, String>(crate::desktop_host::LocalClipboardBundle {
+                        kind: "empty".to_owned(),
+                        text: String::new(),
+                        files: Vec::new(),
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                    });
+                }
+                let raw = unsafe { kuku_ios_get_clipboard() };
+                let text = if raw.is_null() {
+                    String::new()
+                } else {
+                    let s = unsafe { std::ffi::CStr::from_ptr(raw) }
+                        .to_string_lossy()
+                        .into_owned();
+                    unsafe { kuku_ios_free_str(raw) };
+                    s
+                };
+                let kind = if text.is_empty() {
+                    "empty".to_owned()
+                } else {
+                    "text".to_owned()
+                };
+                let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
+                Ok(crate::desktop_host::LocalClipboardBundle {
+                    kind,
+                    text,
+                    files: Vec::new(),
+                    seq,
+                    updated_at_ms,
+                    age_ms,
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())??
         };
         if should_suppress && is_suppressed_clipboard_echo(&bundle) {
             return Ok(crate::desktop_host::LocalClipboardBundle {
@@ -8033,6 +8485,8 @@ pub async fn read_local_clipboard_bundle(
                 text: String::new(),
                 files: Vec::new(),
                 seq: bundle.seq,
+                updated_at_ms: bundle.updated_at_ms,
+                age_ms: bundle.age_ms,
             });
         }
         Ok(bundle)
@@ -8061,23 +8515,7 @@ pub async fn write_local_clipboard_text(text: String, app: AppHandle) -> Result<
     }
     #[cfg(target_os = "android")]
     {
-        let _ = (&text, &app);
-        #[cfg(feature = "role-agent")]
-        {
-            use tauri::Manager;
-            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
-                && handle
-                    .0
-                    .run_mobile_plugin::<serde_json::Value>(
-                        "setSystemClipboard",
-                        serde_json::json!({ "text": text }),
-                    )
-                    .is_ok()
-            {
-                return Ok(());
-            }
-        }
-        Err("clipboard_fallback".into())
+        android_write_system_clipboard_text(&app, &text)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {

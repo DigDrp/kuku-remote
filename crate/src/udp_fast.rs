@@ -119,12 +119,20 @@ impl FecSuppressionController {
     }
 }
 
-/// Conservative MTU-safe fragment payload size (`1120` bytes plaintext + `34` bytes header/tag = `1154` bytes UDP payload),
-/// avoiding IP fragmentation across PPPoE, 4G/5G GTP tunnels, and virtual overlay links.
-pub const MAX_UDP_VIDEO_CHUNK: usize = 1120;
+/// Conservative 1280-PMTU-safe outbound fragment payload size (`960` bytes plaintext ->
+/// `UDP_PKT_VIDEO_FRAG` = `1004B` UDP / `1052B` IPv6; `UDP_PKT_VIDEO_FEC_PARITY` = `1008B` UDP /
+/// `1056B` IPv6), leaving `224B` headroom under 1280-byte IPv6 + Clash/Sing-box/WireGuard/GTP TUNs.
+pub const MAX_UDP_VIDEO_CHUNK: usize = 960;
+/// Maximum accepted inbound fragment / parity payload size (`>= 1120` legacy `v0.1.8.0081` chunks)
+/// so `960B` and `1120B` peers remain 100% wire-compatible in both directions.
+pub const MAX_INBOUND_UDP_VIDEO_CHUNK: usize = 1400;
+/// Full-MTU wire size (`1008` bytes, matching max `UDP_PKT_VIDEO_FEC_PARITY`) for outbound
+/// `UDP_PKT_PROBE` datagrams so tunnels that drop `1008B` packets never falsely activate `KRP-UDP`.
+pub const UDP_PROBE_WIRE_LEN: usize = 1008;
 const WIRE_HDR_LEN: usize = 20; // [b'K', b'U', kind, dir, session_id(8B LE), pkt_seq(8B LE)]
 const TAG_LEN: usize = 16;
-const MAX_VIDEO_FRAGS_PER_FRAME: u16 = 1024; // caps reassembly at ~1.14 MiB so large 2K/4K IDRs never fall back to TCP control
+const UDP_PROBE_PLAIN_LEN: usize = UDP_PROBE_WIRE_LEN - WIRE_HDR_LEN - TAG_LEN;
+const MAX_VIDEO_FRAGS_PER_FRAME: u16 = 1200; // caps reassembly at ~1.15 MiB so large 2K/4K IDRs never fall back to TCP control
 
 const DIR_CLIENT_TO_HOST: u8 = 0;
 const DIR_HOST_TO_CLIENT: u8 = 1;
@@ -706,7 +714,7 @@ impl PartialUdpFrame {
         };
         let recovered_len = (p.len_xor ^ known_len_xor) as usize;
         if recovered_len == 0
-            || recovered_len > MAX_UDP_VIDEO_CHUNK
+            || recovered_len > MAX_INBOUND_UDP_VIDEO_CHUNK
             || recovered_len > p.xor_payload.len()
         {
             return false;
@@ -852,7 +860,7 @@ impl UdpVideoReassembler {
             let prev_seq = frame_seq.wrapping_sub(back);
             if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq)
                 && now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
-                && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
+                && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 64
             {
                 let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
                 if !missing.is_empty() {
@@ -881,7 +889,7 @@ impl UdpVideoReassembler {
                 continue;
             };
             if now.saturating_duration_since(entry.started_at) >= Duration::from_millis(360)
-                || entry.frag_total.saturating_sub(entry.received_count) > 24
+                || entry.frag_total.saturating_sub(entry.received_count) > 64
                 || now.saturating_duration_since(entry.last_pkt_at) < tlp_silence
             {
                 continue;
@@ -1012,7 +1020,7 @@ impl UdpVideoReassembler {
         if frag_total == 0
             || frag_idx >= frag_total
             || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
-            || (frag_total > 1 && payload.len() > MAX_UDP_VIDEO_CHUNK)
+            || (frag_total > 1 && payload.len() > MAX_INBOUND_UDP_VIDEO_CHUNK)
             || payload.len() > 2048
         {
             return UdpReassemblyOutcome::default();
@@ -1134,7 +1142,7 @@ impl UdpVideoReassembler {
         if !(2..=MAX_VIDEO_FRAGS_PER_FRAME).contains(&frag_total)
             || !(2..=8).contains(&group_count)
             || group_start.saturating_add(u16::from(group_count)) > frag_total
-            || xor_payload.len() > MAX_UDP_VIDEO_CHUNK
+            || xor_payload.len() > MAX_INBOUND_UDP_VIDEO_CHUNK
         {
             return UdpReassemblyOutcome::default();
         }
@@ -1614,7 +1622,8 @@ impl HostUdpSessionHandle {
         let Some(initial_addr) = self.slot.active_peer_addr() else {
             return false;
         };
-        let is_lan_peer = crate::ws::is_private_lan_ip(&initial_addr.ip());
+        let is_lan_peer = self.mux.relay_info.is_none()
+            && crate::discovery::is_endpoint_on_local_lan(&initial_addr.to_string(), false);
         // Proactively attach Parity FEC on BOTH LAN and WAN multi-chunk frames (`>= 4` chunks ->
         // 12.5% parity; `>= 28` chunks large P/IDR frames -> 25% parity `group_size = 4`) so Wi-Fi
         // and VPN `utun` burst drops reconstruct in 0 RTT without stalling the H.264 stream!
@@ -1684,21 +1693,27 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~22 KB), INCLUDING
-            // on LAN, so 80–300 packet window-drag / IDR bursts never overflow Wi-Fi or macOS VPN
-            // `utun` socket buffers! Capped strictly at `<= 5ms` total wall-clock.
+            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB), INCLUDING
+            // on LAN, so 60–300 packet window-drag / IDR bursts never overflow Wi-Fi, carrier, or
+            // VPN `utun`/`tun0` socket buffers (`<= 5ms` on local LAN; `<= 25ms` on WAN/Relay so
+            // large IDR keyframes don't blast unpaced after 2 Windows timer ticks).
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
             let pace_bps = if is_lan_peer {
                 96_000_000u64
             } else {
                 (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
             };
-            let burst_bits: u64 = 16 * 1160 * 8;
+            let burst_bits: u64 = 16 * (UDP_PROBE_WIRE_LEN as u64) * 8;
             let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(250, 900);
+            let max_pace_budget = if is_lan_peer {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_millis(25)
+            };
             let pace_started = Instant::now();
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < Duration::from_millis(5) {
+                if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < max_pace_budget {
                     tokio::time::sleep(Duration::from_micros(pace_us)).await;
                     if let Some(updated) = self.slot.active_peer_addr() {
                         cur_addr = updated;
@@ -2389,13 +2404,16 @@ impl HostUdpMux {
                                     // never tear down a live UDP stream on reordered or duplicate probes!
                                     slot.rx_confirmed.store(false, Ordering::Relaxed);
                                 }
-                            } else {
-                                // Legacy 8-byte probe client
+                            } else if plain.len() >= 8 {
+                                // Legacy 8-byte probe client (`44B` wire)
                                 slot.rx_confirmed.store(true, Ordering::Relaxed);
+                            } else {
+                                continue;
                             }
+                            let ack_plain = &plain[..plain.len().min(UDP_PROBE_PLAIN_LEN)];
                             if let Ok(ack) = slot
                                 .cipher
-                                .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, plain)
+                                .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
                             {
                                 mux_rx.prepare_outbound_route(peer);
                                 if rx_sock.try_send_to(&ack, peer).is_err() {
@@ -2514,7 +2532,7 @@ impl HostUdpMux {
 }
 
 pub fn seal_client_probe(cipher: &KrpUdpCipher, ts_ms: u64) -> Result<Vec<u8>, String> {
-    cipher.seal_datagram(UDP_PKT_PROBE, DIR_CLIENT_TO_HOST, &ts_ms.to_le_bytes())
+    seal_client_probe_with_rx_state(cipher, ts_ms, true)
 }
 
 pub fn seal_client_probe_with_rx_state(
@@ -2522,7 +2540,7 @@ pub fn seal_client_probe_with_rx_state(
     ts_ms: u64,
     rx_confirmed: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut plain = [0u8; 9];
+    let mut plain = [0u8; UDP_PROBE_PLAIN_LEN];
     plain[0..8].copy_from_slice(&ts_ms.to_le_bytes());
     plain[8] = u8::from(rx_confirmed);
     cipher.seal_datagram(UDP_PKT_PROBE, DIR_CLIENT_TO_HOST, &plain)
@@ -2648,7 +2666,9 @@ mod tests {
         let host_cipher = KrpUdpCipher::new(&key).unwrap();
         let client_cipher = KrpUdpCipher::new(&key).unwrap();
 
-        let orig_frame: Vec<u8> = (0..5917).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        let orig_frame: Vec<u8> = (0..(5 * MAX_UDP_VIDEO_CHUNK + 317))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
         let dgrams =
             fragment_and_seal_video_frame_with_fec(&host_cipher, 77, &orig_frame, 4).unwrap();
         // 6 data chunks + 2 parity chunks (for [0..4] and [4..6]) = 8 datagrams
@@ -2686,8 +2706,10 @@ mod tests {
         let host_cipher = KrpUdpCipher::new(&key).unwrap();
         let client_cipher = KrpUdpCipher::new(&key).unwrap();
 
-        // 5-chunk video frame (~5.2 KB) sent with FEC=0 (clean-link suppressed mode)
-        let orig_frame: Vec<u8> = (0..5200).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        // 5-chunk video frame sent with FEC=0 (clean-link suppressed mode)
+        let orig_frame: Vec<u8> = (0..(4 * MAX_UDP_VIDEO_CHUNK + 600))
+            .map(|i| ((i * 19 + 7) & 0xff) as u8)
+            .collect();
         let now = Instant::now();
         let mut rtx_cache = UdpRtxSentCache::new(now);
         rtx_cache.record_sent_frame(12, Arc::from(orig_frame.as_slice()), now);
@@ -2759,7 +2781,9 @@ mod tests {
         let client_cipher = KrpUdpCipher::new(&key).unwrap();
 
         // 4-chunk frame where ONLY the final trailing chunk (#3) is dropped by a router buffer tail-drop
-        let orig_frame: Vec<u8> = (0..4000).map(|i| ((i * 31 + 11) & 0xff) as u8).collect();
+        let orig_frame: Vec<u8> = (0..(3 * MAX_UDP_VIDEO_CHUNK + 520))
+            .map(|i| ((i * 31 + 11) & 0xff) as u8)
+            .collect();
         let t0 = Instant::now();
         let mut rtx_cache = UdpRtxSentCache::new(t0);
         rtx_cache.record_sent_frame(77, Arc::from(orig_frame.as_slice()), t0);
@@ -2828,8 +2852,9 @@ mod tests {
         // 1. Client sends unconfirmed probe (`rx_confirmed = false`): Host MUST echo `PROBE_ACK`
         //    yet keep `handle.is_active() == false` so video never blackholes on asymmetric VPNs!
         let probe0 = seal_client_probe_with_rx_state(&client_cipher, 100, false).unwrap();
+        assert_eq!(probe0.len(), UDP_PROBE_WIRE_LEN);
         cli_sock.send_to(&probe0, host_addr).await.unwrap();
-        let mut ack_buf = [0u8; 256];
+        let mut ack_buf = [0u8; 2048];
         let (n, _) = tokio::time::timeout(Duration::from_secs(1), cli_sock.recv_from(&mut ack_buf))
             .await
             .unwrap()
@@ -2861,9 +2886,15 @@ mod tests {
         let client_cipher = KrpUdpCipher::new(&key).unwrap();
 
         let t0 = Instant::now();
-        let f100: Vec<u8> = (0..4200).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
-        let f101: Vec<u8> = (0..3100).map(|i| ((i * 17 + 5) & 0xff) as u8).collect();
-        let f102: Vec<u8> = (0..2100).map(|i| ((i * 23 + 9) & 0xff) as u8).collect();
+        let f100: Vec<u8> = (0..(3 * MAX_UDP_VIDEO_CHUNK + 500))
+            .map(|i| ((i * 13 + 3) & 0xff) as u8)
+            .collect();
+        let f101: Vec<u8> = (0..(2 * MAX_UDP_VIDEO_CHUNK + 500))
+            .map(|i| ((i * 17 + 5) & 0xff) as u8)
+            .collect();
+        let f102: Vec<u8> = (0..(MAX_UDP_VIDEO_CHUNK + 500))
+            .map(|i| ((i * 23 + 9) & 0xff) as u8)
+            .collect();
 
         let mut rtx_cache = UdpRtxSentCache::new(t0);
         rtx_cache.record_sent_frame(100, Arc::from(f100.as_slice()), t0);
@@ -3117,5 +3148,87 @@ mod tests {
             t_resume + Duration::from_millis(20),
         );
         assert_eq!(out1.completed_frame.as_deref(), Some(&[0xAA, 0xBB, 3, 1][..]));
+    }
+
+    #[tokio::test]
+    async fn pmtu_1280_safe_960_chunks_1008_probe_legacy_1120_compat_and_64_nack_cutoff() {
+        assert_eq!(MAX_UDP_VIDEO_CHUNK, 960);
+        assert_eq!(UDP_PROBE_WIRE_LEN, 1008);
+
+        let (key, _, _) = generate_udp_session_key();
+        let host_cipher = KrpUdpCipher::new(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        // 1. Outbound probes MUST be padded to 1008 bytes total wire length, while legacy 45B probes remain accepted
+        let p_full = seal_client_probe(&client_cipher, 1234).unwrap();
+        assert_eq!(p_full.len(), 1008);
+        let p_state = seal_client_probe_with_rx_state(&client_cipher, 5678, false).unwrap();
+        assert_eq!(p_state.len(), 1008);
+
+        let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+            .expect("bind loopback HostUdpMux");
+        let (handle, _urx) = mux.register_session(&key).expect("register_session");
+        let cli_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            mux.local_port,
+        );
+        let legacy_plain = [42, 0, 0, 0, 0, 0, 0, 0, 1u8];
+        let legacy_probe = client_cipher
+            .seal_datagram(UDP_PKT_PROBE, DIR_CLIENT_TO_HOST, &legacy_plain)
+            .unwrap();
+        assert_eq!(legacy_probe.len(), 45);
+        cli_sock.send_to(&legacy_probe, host_addr).await.unwrap();
+        let mut ack_buf = [0u8; 2048];
+        let (ack_n, _) = tokio::time::timeout(Duration::from_secs(1), cli_sock.recv_from(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_n, 45);
+        assert!(handle.is_active());
+
+        // 2. Outbound video fragments <= 1004B and FEC parity <= 1008B
+        let big_frame: Vec<u8> = (0..10_000).map(|i| (i & 0xff) as u8).collect();
+        let dgrams =
+            fragment_and_seal_video_frame_with_fec(&host_cipher, 9, &big_frame, 4).unwrap();
+        assert!(dgrams.iter().all(|d| d.len() <= 1008));
+
+        // 3. Backward compatibility: legacy 1120B fragments + 1120B parity from v0.1.8.0081 host reassemble & FEC-recover cleanly
+        let mut reasm = UdpVideoReassembler::default();
+        let now = Instant::now();
+        let c0 = vec![0xA1u8; 1120];
+        let c1 = vec![0xB2u8; 1120];
+        let xor_1120: Vec<u8> = c0.iter().zip(&c1).map(|(&a, &b)| a ^ b).collect();
+        let len_xor_1120 = (c0.len() as u16) ^ (c1.len() as u16);
+        let mut frag0_plain = Vec::with_capacity(8 + 1120);
+        frag0_plain.extend_from_slice(&55u32.to_le_bytes());
+        frag0_plain.extend_from_slice(&0u16.to_le_bytes());
+        frag0_plain.extend_from_slice(&2u16.to_le_bytes());
+        frag0_plain.extend_from_slice(&c0);
+        assert!(reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &frag0_plain, now).completed_frame.is_none());
+
+        let mut parity_plain = Vec::with_capacity(12 + 1120);
+        parity_plain.extend_from_slice(&55u32.to_le_bytes());
+        parity_plain.extend_from_slice(&0u16.to_le_bytes());
+        parity_plain.extend_from_slice(&2u16.to_le_bytes());
+        parity_plain.push(2u8);
+        parity_plain.push(0u8);
+        parity_plain.extend_from_slice(&len_xor_1120.to_le_bytes());
+        parity_plain.extend_from_slice(&xor_1120);
+        let recovered = reasm.push_datagram(UDP_PKT_VIDEO_FEC_PARITY, &parity_plain, now);
+        assert!(recovered.fec_recovered);
+        let mut expected_legacy = c0;
+        expected_legacy.extend_from_slice(&c1);
+        assert_eq!(recovered.completed_frame.unwrap(), expected_legacy);
+
+        // 4. Relaxed 64-fragment NACK cutoff: 40 missing fragments (> 24, <= 64) STILL emit TLP NACKs
+        let mut hdr = Vec::with_capacity(16);
+        hdr.extend_from_slice(&88u32.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&41u16.to_le_bytes());
+        hdr.extend_from_slice(&[1, 2, 3, 4]);
+        let _ = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &hdr, now);
+        let tlp_nacks = reasm.poll_tail_loss_nacks(now + Duration::from_millis(30), 28);
+        assert!(!tlp_nacks.is_empty(), "40 missing fragments (<= 64) must emit TLP NACKs");
     }
 }

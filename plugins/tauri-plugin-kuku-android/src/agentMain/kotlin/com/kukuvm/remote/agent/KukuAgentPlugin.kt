@@ -2,8 +2,6 @@ package com.kukuvm.remote.agent
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -175,6 +173,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         runCatching { activity.getExternalFilesDir("diagnostics")?.mkdirs() }
         KukuNativeBridge.ensureLoaded()
         KukuWindowInsetsBridge.attach(activity, webView)
+        com.kukuvm.remote.KukuClipboardBridge.attach(activity)
         KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
     }
@@ -494,16 +493,8 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun getSystemClipboard(invoke: Invoke) {
         activity.runOnUiThread {
-            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val text = runCatching {
-                cm?.primaryClip?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)
-                    ?.coerceToText(activity)
-                    ?.toString()
-            }.getOrNull().orEmpty()
-            val ret = JSObject()
-            ret.put("text", text)
-            invoke.resolve(ret)
+            val snap = com.kukuvm.remote.KukuClipboardBridge.readSnapshot(activity)
+            invoke.resolve(com.kukuvm.remote.KukuClipboardBridge.snapshotToJs(snap))
         }
     }
 
@@ -511,13 +502,8 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     fun setSystemClipboard(invoke: Invoke) {
         val text = invoke.parseArgs(AgentClipboardArgs::class.java).text
         activity.runOnUiThread {
-            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            runCatching {
-                cm?.setPrimaryClip(ClipData.newPlainText("KuKu Remote", text))
-            }
-            val ret = JSObject()
-            ret.put("ok", cm != null)
-            invoke.resolve(ret)
+            val snap = com.kukuvm.remote.KukuClipboardBridge.writeText(activity, text)
+            invoke.resolve(com.kukuvm.remote.KukuClipboardBridge.snapshotToJs(snap, ok = true))
         }
     }
 

@@ -2294,17 +2294,6 @@ export const remoteApi = {
   },
 
   async readLocalClipboardBundle(suppressEcho = false): Promise<LocalClipboardBundle> {
-    if (!hasNativeRuntime()) {
-      let text = "";
-      try {
-        if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
-          text = await navigator.clipboard.readText();
-        }
-      } catch {
-        text = "";
-      }
-      return { kind: text ? "text" : "empty", text, files: [], seq: 0 };
-    }
     const raw = await invoke<{
       kind?: string;
       text?: string | null;
@@ -2318,6 +2307,10 @@ export const remoteApi = {
         isDir?: boolean;
       }>;
       seq?: number;
+      updated_at_ms?: number;
+      updatedAtMs?: number;
+      age_ms?: number | null;
+      ageMs?: number | null;
     }>("read_local_clipboard_bundle", { suppressEcho });
     const files = Array.isArray(raw?.files)
       ? raw.files
@@ -2337,11 +2330,17 @@ export const remoteApi = {
         : rawKind === "text" || Boolean(text)
         ? "text"
         : "empty";
+    const updatedAtMs = Number(raw?.updatedAtMs ?? raw?.updated_at_ms ?? 0) || 0;
+    const rawAge = raw?.ageMs ?? raw?.age_ms;
+    const ageMs =
+      typeof rawAge === "number" && Number.isFinite(rawAge) && rawAge >= 0 ? rawAge : null;
     return {
       kind,
       text,
       files,
       seq: Number(raw?.seq ?? 0) || 0,
+      updatedAtMs,
+      ageMs,
     };
   },
 
@@ -2364,9 +2363,6 @@ export const remoteApi = {
     targetId?: string,
     hostId?: string | null
   ): Promise<RemoteClipboardBundle> {
-    if (!hasNativeRuntime()) {
-      return { kind: "empty", text: "", files: [], seq: 0 };
-    }
     const raw = await invoke<{
       kind?: string;
       text?: string | null;
@@ -2380,6 +2376,10 @@ export const remoteApi = {
         isDir?: boolean;
       }>;
       seq?: number;
+      updated_at_ms?: number;
+      updatedAtMs?: number;
+      age_ms?: number | null;
+      ageMs?: number | null;
     }>("get_remote_clipboard_bundle", {
       hostId: hostId ?? null,
       targetId: targetId ?? null,
@@ -2394,11 +2394,17 @@ export const remoteApi = {
           }))
           .filter((f) => Boolean(f.remotePath))
       : [];
+    const updatedAtMs = Number(raw?.updatedAtMs ?? raw?.updated_at_ms ?? 0) || 0;
+    const rawAge = raw?.ageMs ?? raw?.age_ms;
+    const ageMs =
+      typeof rawAge === "number" && Number.isFinite(rawAge) && rawAge >= 0 ? rawAge : null;
     return {
       kind: String(raw?.kind ?? (files.length > 0 ? "files" : raw?.text ? "text" : "empty")),
       text: typeof raw?.text === "string" ? raw.text : "",
       files,
       seq: Number(raw?.seq ?? 0) || 0,
+      updatedAtMs,
+      ageMs,
     };
   },
 
@@ -2621,12 +2627,12 @@ export function isIosClient(): boolean {
 
 export async function copyTextSafe(text: string): Promise<boolean> {
   if (!text) return false;
-  if (isIosClient()) {
+  if (hasNativeRuntime()) {
     try {
       await remoteApi.writeLocalClipboardText(text);
       return true;
     } catch {
-      // fall through to browser clipboard
+      // fall through to browser clipboard fallback
     }
   }
   try {
@@ -2646,7 +2652,7 @@ export async function copyTextSafe(text: string): Promise<boolean> {
 }
 
 export async function pasteTextSafe(): Promise<string> {
-  if (isIosClient()) {
+  if (hasNativeRuntime()) {
     try {
       const nativeTxt = await remoteApi.readLocalClipboardText();
       if (nativeTxt) return nativeTxt;

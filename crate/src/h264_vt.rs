@@ -2335,6 +2335,7 @@ mod win_mf {
         _d3d11_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
         async_event_rx: Option<std::sync::mpsc::Receiver<u32>>,
         is_async_mft: bool,
+        cpu_720p_cap: bool,
         is_shut_down: bool,
         provides_output_samples: bool,
         input_ring: Vec<(IMFSample, windows::Win32::Media::MediaFoundation::IMFMediaBuffer)>,
@@ -2431,13 +2432,35 @@ mod win_mf {
             }
         }
         /// Microsoft's built-in CPU H.264 MFT (`CLSID_CMS_H264_ENCODER_MFT` / `mfh264enc.dll`)
-        /// runs purely on CPU cores. Clamp CPU fallback dimensions to `1280x720` (proportional)
-        /// so systems without hardware GPU encoders (VMs, older iGPUs) stay smooth without
-        /// saturating CPU cores on software 1080p60 CABAC encoding!
+        /// supports up to `2048x2048` and Level 4.1/4.2 (`8,160 <= 8,192` macroblocks). Clamp CPU
+        /// fallback dimensions to `1920x1080` (proportional) so `1920x1080` encodes 1:1 unscaled
+        /// and 2K/4K screens on GPU-less Windows Servers encode at crisp `1920x1080`!
         fn clamp_cpu_mft_dims(w: u32, h: u32) -> (u32, u32) {
             let mut dw = (w & !1).max(16);
             let mut dh = (h & !1).max(16);
-            let (cap_w, cap_h) = if dw >= dh { (1280u32, 720u32) } else { (720u32, 1280u32) };
+            let (cap_w, cap_h) = if dw >= dh {
+                (1920u32, 1080u32)
+            } else {
+                (1080u32, 1920u32)
+            };
+            if dw > cap_w || dh > cap_h {
+                let scale_w = (cap_w as f64) / (dw as f64);
+                let scale_h = (cap_h as f64) / (dh as f64);
+                let scale = scale_w.min(scale_h);
+                dw = (((dw as f64 * scale).round() as u32) & !1).clamp(16, cap_w);
+                dh = (((dh as f64 * scale).round() as u32) & !1).clamp(16, cap_h);
+            }
+            (dw, dh)
+        }
+
+        fn clamp_cpu_mft_720p_dims(w: u32, h: u32) -> (u32, u32) {
+            let mut dw = (w & !1).max(16);
+            let mut dh = (h & !1).max(16);
+            let (cap_w, cap_h) = if dw >= dh {
+                (1280u32, 720u32)
+            } else {
+                (720u32, 1280u32)
+            };
             if dw > cap_w || dh > cap_h {
                 let scale_w = (cap_w as f64) / (dw as f64);
                 let scale_h = (cap_h as f64) / (dh as f64);
@@ -2613,6 +2636,7 @@ mod win_mf {
                 provides_output_samples: bool,
                 output_buf_size: u32,
                 chosen_prof: u32,
+                accepted_fps: u32,
                 qp_state: (u32, u32),
             }
 
@@ -2623,6 +2647,7 @@ mod win_mf {
                     Option<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
                 d3d11_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
                 is_async_mft: bool,
+                cpu_720p_cap: bool,
                 even_w: u32,
                 even_h: u32,
                 cfg: InitializedMftConfig,
@@ -2632,7 +2657,8 @@ mod win_mf {
             let orig_even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
             let nominal_mft_fps = fps_clamped.max(15);
-            let bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
+            let hw_bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
+            let cpu_bps_clamped = bitrate_bps.clamp(100_000, 16_000_000);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -2643,6 +2669,11 @@ mod win_mf {
                                 w_px: u32,
                                 h_px: u32|
                  -> Result<InitializedMftConfig, String> {
+                    let eff_bps = if is_async {
+                        hw_bps_clamped
+                    } else {
+                        cpu_bps_clamped
+                    };
                     if let Ok(attrs) = mft.GetAttributes() {
                         if is_async {
                             let _ = attrs.SetUINT32(
@@ -2661,7 +2692,7 @@ mod win_mf {
                         Self::apply_low_latency_props(
                             api,
                             (w_px, h_px),
-                            bps_clamped,
+                            eff_bps,
                             is_async,
                             H264_PROFILE_HIGH,
                             explicit_qp_bounds,
@@ -2670,7 +2701,7 @@ mod win_mf {
                     }
 
                     let frame_size_packed = ((w_px as u64) << 32) | (h_px as u64);
-                    let frame_rate_packed = ((nominal_mft_fps as u64) << 32) | 1u64;
+                    let frame_rate_packed = (u64::from(nominal_mft_fps) << 32) | 1u64;
 
                     let out_type: IMFMediaType =
                         MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;
@@ -2681,7 +2712,7 @@ mod win_mf {
                         .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
                         .map_err(|e| e.to_string())?;
                     out_type
-                        .SetUINT32(&MF_MT_AVG_BITRATE, bps_clamped)
+                        .SetUINT32(&MF_MT_AVG_BITRATE, eff_bps)
                         .map_err(|e| e.to_string())?;
                     out_type
                         .SetUINT64(&MF_MT_FRAME_SIZE, frame_size_packed)
@@ -2697,35 +2728,57 @@ mod win_mf {
                         1,
                     );
                     Self::tag_bt709_studio_color(&out_type);
+                    // Cascade `MF_MT_FRAME_RATE` across deduplicated `[nominal_mft_fps, 60, 30]`
+                    // so Windows 10 / Server SKUs where `mfh264enc.dll` enforces Level 4.1 `MaxMBPS`
+                    // (`1920x1080 @ 30fps` nominal media-type attribute) always accept `1920x1080`!
+                    let mut fps_candidates = [0u32; 3];
+                    let mut fps_cand_len = 0usize;
+                    for &cand_fps in &[nominal_mft_fps, 60u32, 30u32] {
+                        if !fps_candidates[..fps_cand_len].contains(&cand_fps) {
+                            fps_candidates[fps_cand_len] = cand_fps;
+                            fps_cand_len += 1;
+                        }
+                    }
                     // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on GPU Async MFTs for
                     // +40% ClearType text sharpness (`0` B-frames), while preferring Baseline (`CAVLC`)
                     // on CPU fallback (`!is_async`) to avoid costly multi-core CPU CABAC overhead!
                     let mut out_type_ok = false;
                     let base_prof = eAVEncH264VProfile_Base.0 as u32;
                     let mut chosen_prof = base_prof;
+                    let mut accepted_fps = nominal_mft_fps;
                     let prof_order: [u32; 3] = if is_async {
                         [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
                     } else {
                         [base_prof, H264_PROFILE_MAIN, H264_PROFILE_HIGH]
                     };
-                    for &prof_idc in &prof_order {
-                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, frame_rate_packed);
+                    'prof_loop: for &prof_idc in &prof_order {
                         let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, prof_idc);
-                        if mft.SetOutputType(0, &out_type, 0).is_ok() {
-                            chosen_prof = prof_idc;
-                            out_type_ok = true;
-                            break;
-                        }
-                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
-                        if mft.SetOutputType(0, &out_type, 0).is_ok() {
-                            chosen_prof = prof_idc;
-                            out_type_ok = true;
-                            break;
+                        for &try_fps in &fps_candidates[..fps_cand_len] {
+                            let try_rate_packed = (u64::from(try_fps) << 32) | 1u64;
+                            let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, try_rate_packed);
+                            if mft.SetOutputType(0, &out_type, 0).is_ok() {
+                                chosen_prof = prof_idc;
+                                accepted_fps = try_fps;
+                                out_type_ok = true;
+                                break 'prof_loop;
+                            }
                         }
                     }
                     if !out_type_ok {
-                        return Err("MFT SetOutputType(H264 High/Main/Base) failed".into());
+                        return Err(format!(
+                            "MFT SetOutputType(H264 High/Main/Base {w_px}x{h_px}) failed"
+                        ));
                     }
+
+                    let mut in_fps_candidates = [0u32; 4];
+                    let mut in_fps_len = 0usize;
+                    for &cand_fps in &[accepted_fps, nominal_mft_fps, 60u32, 30u32] {
+                        if !in_fps_candidates[..in_fps_len].contains(&cand_fps) {
+                            in_fps_candidates[in_fps_len] = cand_fps;
+                            in_fps_len += 1;
+                        }
+                    }
+                    let accepted_rate_packed = (u64::from(accepted_fps) << 32) | 1u64;
 
                     let in_type: IMFMediaType =
                         MFCreateMediaType().map_err(|e| format!("MFCreateMediaType in: {e}"))?;
@@ -2739,7 +2792,7 @@ mod win_mf {
                         .SetUINT64(&MF_MT_FRAME_SIZE, frame_size_packed)
                         .map_err(|e| e.to_string())?;
                     in_type
-                        .SetUINT64(&MF_MT_FRAME_RATE, frame_rate_packed)
+                        .SetUINT64(&MF_MT_FRAME_RATE, accepted_rate_packed)
                         .map_err(|e| e.to_string())?;
                     in_type
                         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
@@ -2749,10 +2802,22 @@ mod win_mf {
                         1,
                     );
                     Self::tag_bt709_studio_color(&in_type);
-                    if mft.SetInputType(0, &in_type, 0).is_err() {
-                        let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
-                        mft.SetInputType(0, &in_type, 0)
-                            .map_err(|e| format!("MFT SetInputType(NV12) failed: {e}"))?;
+                    let mut last_in_err = None;
+                    for &try_in_fps in &in_fps_candidates[..in_fps_len] {
+                        let _ = in_type
+                            .SetUINT64(&MF_MT_FRAME_RATE, (u64::from(try_in_fps) << 32) | 1u64);
+                        match mft.SetInputType(0, &in_type, 0) {
+                            Ok(()) => {
+                                last_in_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                last_in_err = Some(e);
+                            }
+                        }
+                    }
+                    if let Some(e) = last_in_err {
+                        return Err(format!("MFT SetInputType(NV12 {w_px}x{h_px}) failed: {e}"));
                     }
 
                     // Re-apply low-latency / 0-B-frame properties AFTER SetOutputType/SetInputType
@@ -2761,7 +2826,7 @@ mod win_mf {
                         Self::apply_low_latency_props(
                             api,
                             (w_px, h_px),
-                            bps_clamped,
+                            eff_bps,
                             is_async,
                             chosen_prof,
                             explicit_qp_bounds,
@@ -2784,12 +2849,13 @@ mod win_mf {
                         provides_output_samples,
                         output_buf_size,
                         chosen_prof,
+                        accepted_fps,
                         qp_state,
                     })
                 };
 
                 // Try ALL hardware/sync MFT candidates in order (supporting dual-GPU Optimus/Advantage laptops)
-                // before falling back to 8-thread `CLSID_CMS_H264_ENCODER_MFT` (`<=1080p`).
+                // before falling back to `CLSID_CMS_H264_ENCODER_MFT` (`<=1080p`, with `720p` safety fallback).
                 let mut selected: Option<SelectedMftInstance> = None;
 
                 if prefer_hw_mft
@@ -2803,11 +2869,12 @@ mod win_mf {
                             let _ = act.ShutdownObject();
                             continue;
                         }
-                        let (cw, ch) = if is_async {
+                        let (mut cw, mut ch) = if is_async {
                             (orig_even_w, orig_even_h)
                         } else {
                             Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h)
                         };
+                        let mut cand_cpu_720p_cap = false;
                         let mut bound_dxgi: Option<(
                             windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
                             windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -2827,6 +2894,23 @@ mod win_mf {
                                     Err(first_err)
                                 }
                             }
+                            Err(first_err) if !is_async && (cw > 1280 || ch > 720) => {
+                                let (cw720, ch720) =
+                                    Self::clamp_cpu_mft_720p_dims(orig_even_w, orig_even_h);
+                                if (cw720, ch720) != (cw, ch) {
+                                    match init_mft(&mft, false, cw720, ch720) {
+                                        Ok(cfg) => {
+                                            cw = cw720;
+                                            ch = ch720;
+                                            cand_cpu_720p_cap = true;
+                                            Ok(cfg)
+                                        }
+                                        Err(e720) => Err(e720),
+                                    }
+                                } else {
+                                    Err(first_err)
+                                }
+                            }
                             Err(e) => Err(e),
                         };
                         match init_res {
@@ -2841,6 +2925,7 @@ mod win_mf {
                                     dxgi_manager,
                                     d3d11_device,
                                     is_async_mft: is_async,
+                                    cpu_720p_cap: cand_cpu_720p_cap,
                                     even_w: cw,
                                     even_h: ch,
                                     cfg,
@@ -2868,6 +2953,7 @@ mod win_mf {
                     dxgi_manager,
                     d3d11_device,
                     is_async_mft,
+                    cpu_720p_cap,
                     even_w,
                     even_h,
                     cfg:
@@ -2876,29 +2962,56 @@ mod win_mf {
                             provides_output_samples,
                             output_buf_size,
                             chosen_prof,
+                            accepted_fps,
                             qp_state: applied_qp_bounds,
                         },
                 } = if let Some(ok_inst) = selected {
                     ok_inst
                 } else {
-                    let cpu_mft: IMFTransform = CoCreateInstance(
-                        &CLSID_CMS_H264_ENCODER_MFT,
-                        None,
-                        CLSCTX_INPROC_SERVER,
-                    )
-                    .map_err(|e| format!("CoCreateInstance fallback H264 MFT failed: {e}"))?;
-                    let (cw, ch) = Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h);
-                    let cfg = init_mft(&cpu_mft, false, cw, ch)?;
+                    let create_cpu_mft = || -> Result<IMFTransform, String> {
+                        CoCreateInstance(&CLSID_CMS_H264_ENCODER_MFT, None, CLSCTX_INPROC_SERVER)
+                            .map_err(|e| format!("CoCreateInstance fallback H264 MFT failed: {e}"))
+                    };
+                    let mut cpu_mft = create_cpu_mft()?;
+                    let (mut cw, mut ch) = Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h);
+                    let mut fallback_cpu_720p_cap = false;
+                    let cfg = match init_mft(&cpu_mft, false, cw, ch) {
+                        Ok(cfg) => cfg,
+                        Err(first_err) if cw > 1280 || ch > 720 => {
+                            let (cw720, ch720) =
+                                Self::clamp_cpu_mft_720p_dims(orig_even_w, orig_even_h);
+                            if (cw720, ch720) != (cw, ch) {
+                                if let Ok(sh) = cpu_mft.cast::<IMFShutdown>() {
+                                    let _ = sh.Shutdown();
+                                }
+                                cpu_mft = create_cpu_mft()?;
+                                cw = cw720;
+                                ch = ch720;
+                                fallback_cpu_720p_cap = true;
+                                init_mft(&cpu_mft, false, cw, ch)?
+                            } else {
+                                return Err(first_err);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    };
                     SelectedMftInstance {
                         transform: cpu_mft,
                         activate: None,
                         dxgi_manager: None,
                         d3d11_device: None,
                         is_async_mft: false,
+                        cpu_720p_cap: fallback_cpu_720p_cap,
                         even_w: cw,
                         even_h: ch,
                         cfg,
                     }
+                };
+
+                let eff_bps_clamped = if is_async_mft {
+                    hw_bps_clamped
+                } else {
+                    cpu_bps_clamped
                 };
 
                 let async_event_rx = if is_async_mft {
@@ -2949,14 +3062,21 @@ mod win_mf {
                     Some(s)
                 };
 
-                static LOGGED_WIN_ENC: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !LOGGED_WIN_ENC.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                static LAST_LOGGED_WIN_ENC_SIG: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let enc_sig = (1u64 << 63)
+                    | (u64::from(is_async_mft) << 48)
+                    | (u64::from(chosen_prof & 0xFFFF) << 32)
+                    | (u64::from(even_h & 0xFFFF) << 16)
+                    | u64::from(even_w & 0xFFFF);
+                if LAST_LOGGED_WIN_ENC_SIG.swap(enc_sig, std::sync::atomic::Ordering::Relaxed)
+                    != enc_sig
+                {
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Info,
                         "video.encoder",
                         &format!(
-                            "windows MFT ready hw_async={is_async_mft} prof={chosen_prof} {even_w}x{even_h}@{nominal_mft_fps}fps bps={bps_clamped}"
+                            "windows MFT ready hw_async={is_async_mft} prof={chosen_prof} {even_w}x{even_h}@{accepted_fps}fps bps={eff_bps_clamped}"
                         ),
                     );
                 }
@@ -2979,6 +3099,7 @@ mod win_mf {
                     _d3d11_device: d3d11_device,
                     async_event_rx,
                     is_async_mft,
+                    cpu_720p_cap,
                     is_shut_down: false,
                     provides_output_samples,
                     input_ring,
@@ -2998,7 +3119,7 @@ mod win_mf {
                     width: even_w,
                     height: even_h,
                     fps: fps_clamped,
-                    bitrate_bps: bps_clamped,
+                    bitrate_bps: eff_bps_clamped,
                     frame_index: 0,
                     next_pts_100ns: 0,
                     last_encode_at: None,
@@ -3162,7 +3283,12 @@ mod win_mf {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 60_000_000);
+            let max_bps = if self.is_async_mft {
+                60_000_000
+            } else {
+                16_000_000
+            };
+            let clamped = bitrate_bps.clamp(100_000, max_bps);
             if clamped.abs_diff(self.bitrate_bps) < 40_000 {
                 return;
             }
@@ -3453,9 +3579,14 @@ mod win_mf {
             let (mut even_w, mut even_h) =
                 super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
             if !self.is_async_mft {
-                (even_w, even_h) = Self::clamp_cpu_mft_dims(even_w, even_h);
+                (even_w, even_h) = if self.cpu_720p_cap {
+                    Self::clamp_cpu_mft_720p_dims(even_w, even_h)
+                } else {
+                    Self::clamp_cpu_mft_dims(even_w, even_h)
+                };
             }
             if even_w != self.width || even_h != self.height {
+                let prev_cpu_720p_cap = self.cpu_720p_cap;
                 let saved_fps = self.fps;
                 let saved_bps = self.bitrate_bps;
                 let saved_qp = self.explicit_qp_bounds;
@@ -3472,6 +3603,11 @@ mod win_mf {
                     prefer_hw_now,
                     saved_qp,
                 )?;
+                if !self.is_async_mft && prev_cpu_720p_cap {
+                    self.cpu_720p_cap = true;
+                }
+                even_w = self.width;
+                even_h = self.height;
             }
 
             if force_keyframe || self.frame_index == 0 {
@@ -3742,7 +3878,11 @@ mod win_mf {
                             // 8-thread <=1080p CPU MFT for this session so 2K/4K never crash-loops!
                             WIN_ASYNC_MFT_DISABLED
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
-                            let (cw, ch) = Self::clamp_cpu_mft_dims(even_w, even_h);
+                            let (cw, ch) = if self.cpu_720p_cap {
+                                Self::clamp_cpu_mft_720p_dims(even_w, even_h)
+                            } else {
+                                Self::clamp_cpu_mft_dims(even_w, even_h)
+                            };
                             let saved_fps = self.fps;
                             let saved_bps = self.bitrate_bps;
                             let saved_qp = self.explicit_qp_bounds;

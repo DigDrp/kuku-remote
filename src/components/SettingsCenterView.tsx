@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   copyTextSafe,
   isIosClient,
@@ -48,6 +55,7 @@ import {
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   type MobileStageOrientationMode,
+  type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
 } from "../utils/stageViewportPreferences";
 
@@ -63,6 +71,8 @@ interface SettingsCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
   initialMenuSection?: SettingsMenuSection;
+  initialMenuSeq?: number;
+  onCloseSettings?: () => void;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -184,6 +194,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     t,
     isMobile,
     initialMenuSection = "account",
+    initialMenuSeq = 0,
+    onCloseSettings,
     account,
     flavorInfo,
     privateCloud,
@@ -263,7 +275,39 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     if (isMobile && props.initialMenuSection) {
       setMobileSubpage(props.initialMenuSection);
     }
-  }, [initialMenuSection, isMobile, props.initialMenuSection]);
+  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection]);
+
+  useEffect(() => {
+    if (isMobile || !onCloseSettings) return;
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented) return;
+      if (addSelfHostedModalOpen) return;
+      if (
+        document.querySelector(
+          '.kr-modal-backdrop, .kr-pro-popover, .kr-pro-dropdown, .kr-kuku-sheet, [role="dialog"], [aria-modal="true"]'
+        )
+      ) {
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      if (active) {
+        const tag = active.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          active.isContentEditable ||
+          active.closest("[contenteditable]") !== null
+        ) {
+          return;
+        }
+      }
+      ev.preventDefault();
+      onCloseSettings();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isMobile, onCloseSettings, addSelfHostedModalOpen]);
 
   const openMobileSubpage = (sec: SettingsMenuSection) => {
     triggerHapticSafe("light");
@@ -927,6 +971,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     menuItems.find((m) => m.key === (mobileSubpage ?? activeMenu))?.label ??
     t("mobile.tabMe");
 
+  const desktopToggleGridStyle: CSSProperties = {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
+    gap: 10,
+  };
+  const desktopToggleTileStyle: CSSProperties = {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    padding: "8px 10px",
+    borderRadius: 8,
+    background: "var(--bg-elevated)",
+    border: "1px solid var(--border-subtle)",
+    cursor: "pointer",
+  };
+
   return (
     <div
       style={{
@@ -957,9 +1018,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       ) : (
         <aside
           style={{
-            width: 200,
+            width: 248,
             flexShrink: 0,
-            background: "var(--bg-chrome)",
+            background: "var(--bg-sidebar)",
             borderRight: "1px solid var(--border-subtle)",
             padding: "16px 12px",
             display: "flex",
@@ -969,6 +1030,28 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           }}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {onCloseSettings && (
+              <button
+                type="button"
+                className="kr-pro-tb-backhome"
+                style={{
+                  width: "100%",
+                  height: 32,
+                  padding: "0 10px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "flex-start",
+                  gap: 6,
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  marginBottom: 8,
+                }}
+                onClick={onCloseSettings}
+              >
+                <span aria-hidden="true">←</span>
+                <span>{t("proHome.toolbarBackHome")}</span>
+              </button>
+            )}
             <div
               style={{
                 padding: "2px 10px 8px",
@@ -1058,7 +1141,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         style={{
           flex: 1,
           minHeight: 0,
-          padding: isMobile ? "14px 16px 28px" : "20px 24px",
+          padding: isMobile ? "14px 16px 28px" : "22px 28px 32px",
         }}
         onTouchStart={
           isMobile
@@ -1093,7 +1176,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       >
         <div
           style={{
-            maxWidth: 680,
+            maxWidth: isMobile ? 680 : 880,
             display: "flex",
             flexDirection: "column",
             gap: 14,
@@ -2688,95 +2771,74 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {t("mcpHost.sectionTitle")}
                           </div>
 
-                          <label
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                {t("mcpHost.allowRemoteTerminalTitle")}
+                          <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("mcpHost.allowRemoteTerminalTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("mcpHost.allowRemoteTerminalDesc")}
+                                </div>
                               </div>
-                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                {t("mcpHost.allowRemoteTerminalDesc")}
-                              </div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={agentHostStatus.allow_remote_terminal !== false}
-                              onChange={(e) =>
-                                props.onUpdateTerminalAndMcpOptions?.({
-                                  allowRemoteTerminal: e.target.checked,
-                                })
-                              }
-                            />
-                          </label>
+                              <input
+                                type="checkbox"
+                                checked={agentHostStatus.allow_remote_terminal !== false}
+                                onChange={(e) =>
+                                  props.onUpdateTerminalAndMcpOptions?.({
+                                    allowRemoteTerminal: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
 
-                          <label
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                {t("bento.allowGuestPowerTitle")}
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("bento.allowGuestPowerTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("bento.allowGuestPowerDesc")}
+                                </div>
                               </div>
-                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                {t("bento.allowGuestPowerDesc")}
-                              </div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={Boolean(agentHostStatus.allow_guest_power_control)}
-                              onChange={(e) =>
-                                props.onUpdateTerminalAndMcpOptions?.({
-                                  allowGuestPowerControl: e.target.checked,
-                                })
-                              }
-                            />
-                          </label>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(agentHostStatus.allow_guest_power_control)}
+                                onChange={(e) =>
+                                  props.onUpdateTerminalAndMcpOptions?.({
+                                    allowGuestPowerControl: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
 
-                          <label
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                {t("mcpHost.allowMcpTitle")}
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("mcpHost.allowMcpTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("mcpHost.allowMcpDesc")}
+                                </div>
                               </div>
-                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                {t("mcpHost.allowMcpDesc")}
-                              </div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={Boolean(agentHostStatus.mcp_allowed)}
-                              onChange={(e) =>
-                                props.onUpdateTerminalAndMcpOptions?.({
-                                  mcpAllowed: e.target.checked,
-                                })
-                              }
-                            />
-                          </label>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(agentHostStatus.mcp_allowed)}
+                                onChange={(e) =>
+                                  props.onUpdateTerminalAndMcpOptions?.({
+                                    mcpAllowed: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
 
                           {agentHostStatus.mcp_allowed && (
                             <div
                               style={{
                                 display: "grid",
-                                gridTemplateColumns: "1fr 1fr",
+                                gridTemplateColumns:
+                                  "repeat(auto-fit, minmax(min(100%, 210px), 1fr))",
                                 gap: 8,
                                 padding: "8px 10px",
                                 borderRadius: 8,
@@ -2907,67 +2969,109 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </div>
                           )}
 
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("kuku.rememberHostStateTitle")}
-                            </div>
-                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("kuku.rememberHostStateDesc")}
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={agentHostStatus.remember_hosting_state ?? true}
-                            onChange={(e) =>
-                              onUpdateHostPreferences?.({ rememberHostingState: e.target.checked })
-                            }
-                          />
-                        </label>
-
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("kuku.lanOnlyModeTitle")}
-                            </div>
-                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("kuku.lanOnlyModeDesc")}
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(agentHostStatus.lan_only_mode)}
-                            onChange={(e) => {
-                              const next = e.target.checked;
-                              if (onUpdateHostPreferences) {
-                                onUpdateHostPreferences({ lanOnlyMode: next });
-                              } else {
-                                void remoteApi
-                                  .setAgentHostPreferences({ lanOnlyMode: next })
-                                  .then(() => onRefreshAgentStatus());
-                              }
-                            }}
-                          />
-                        </label>
-
                         {!isMobile ? (
                           <>
+                            <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.rememberHostStateTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.rememberHostStateDesc")}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={agentHostStatus.remember_hosting_state ?? true}
+                                  onChange={(e) =>
+                                    onUpdateHostPreferences?.({
+                                      rememberHostingState: e.target.checked,
+                                    })
+                                  }
+                                />
+                              </label>
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.lanOnlyModeTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.lanOnlyModeDesc")}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(agentHostStatus.lan_only_mode)}
+                                  onChange={(e) => {
+                                    const next = e.target.checked;
+                                    if (onUpdateHostPreferences) {
+                                      onUpdateHostPreferences({ lanOnlyMode: next });
+                                    } else {
+                                      void remoteApi
+                                        .setAgentHostPreferences({ lanOnlyMode: next })
+                                        .then(() => onRefreshAgentStatus());
+                                    }
+                                  }}
+                                />
+                              </label>
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.launchAtLoginTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.launchAtLoginDesc")}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(agentHostStatus.launch_at_login)}
+                                  onChange={(e) =>
+                                    onUpdateHostPreferences?.({ launchAtLogin: e.target.checked })
+                                  }
+                                />
+                              </label>
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.closeToTrayTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.closeToTrayDesc")}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={agentHostStatus.close_to_tray ?? true}
+                                  onChange={(e) =>
+                                    onUpdateHostPreferences?.({ closeToTray: e.target.checked })
+                                  }
+                                />
+                              </label>
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.silentAutostartTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.silentAutostartDesc")}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={agentHostStatus.silent_autostart ?? true}
+                                  onChange={(e) =>
+                                    onUpdateHostPreferences?.({ silentAutostart: e.target.checked })
+                                  }
+                                />
+                              </label>
+                            </div>
+
                             <div
                               style={{
                                 display: "flex",
@@ -3013,83 +3117,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </option>
                               </select>
                             </div>
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.launchAtLoginTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.launchAtLoginDesc")}
-                                </div>
-                              </div>
-                              <input
-                                type="checkbox"
-                                checked={Boolean(agentHostStatus.launch_at_login)}
-                                onChange={(e) =>
-                                  onUpdateHostPreferences?.({ launchAtLogin: e.target.checked })
-                                }
-                              />
-                            </label>
-
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.closeToTrayTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.closeToTrayDesc")}
-                                </div>
-                              </div>
-                              <input
-                                type="checkbox"
-                                checked={agentHostStatus.close_to_tray ?? true}
-                                onChange={(e) =>
-                                  onUpdateHostPreferences?.({ closeToTray: e.target.checked })
-                                }
-                              />
-                            </label>
-
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.silentAutostartTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.silentAutostartDesc")}
-                                </div>
-                              </div>
-                              <input
-                                type="checkbox"
-                                checked={agentHostStatus.silent_autostart ?? true}
-                                onChange={(e) =>
-                                  onUpdateHostPreferences?.({ silentAutostart: e.target.checked })
-                                }
-                              />
-                            </label>
 
                             {isMacDesktop && macPrelogin?.supported && (
                               <div
@@ -3359,17 +3386,80 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             )}
                           </>
                         ) : (
-                          !isDesktopPerms &&
-                          !isIosMobile &&
-                          onOpenMobileAutostartWizard && (
-                            <button
-                              type="button"
-                              className="kr-btn"
-                              onClick={onOpenMobileAutostartWizard}
+                          <>
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
                             >
-                              {t("kuku.mobileAutostartBtn")}
-                            </button>
-                          )
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.rememberHostStateTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.rememberHostStateDesc")}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={agentHostStatus.remember_hosting_state ?? true}
+                                onChange={(e) =>
+                                  onUpdateHostPreferences?.({
+                                    rememberHostingState: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.lanOnlyModeTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.lanOnlyModeDesc")}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(agentHostStatus.lan_only_mode)}
+                                onChange={(e) => {
+                                  const next = e.target.checked;
+                                  if (onUpdateHostPreferences) {
+                                    onUpdateHostPreferences({ lanOnlyMode: next });
+                                  } else {
+                                    void remoteApi
+                                      .setAgentHostPreferences({ lanOnlyMode: next })
+                                      .then(() => onRefreshAgentStatus());
+                                  }
+                                }}
+                              />
+                            </label>
+
+                            {!isDesktopPerms &&
+                              !isIosMobile &&
+                              onOpenMobileAutostartWizard && (
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  onClick={onOpenMobileAutostartWizard}
+                                >
+                                  {t("kuku.mobileAutostartBtn")}
+                                </button>
+                              )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -3405,62 +3495,48 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   >
                     {mcpGateway.http_url}
                   </div>
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("mcpHost.gatewayEnableTitle")}
+                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("mcpHost.gatewayEnableTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("mcpHost.gatewayEnableDesc")}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("mcpHost.gatewayEnableDesc")}
+                      <input
+                        type="checkbox"
+                        checked={mcpGateway.running}
+                        onChange={(e) => {
+                          void remoteApi
+                            .setMcpGatewayEnabled(e.target.checked)
+                            .then((next) => setMcpGateway(next))
+                            .catch(() => {});
+                        }}
+                      />
+                    </label>
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("mcpHost.gatewayAllowOperateTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("mcpHost.gatewayAllowOperateDesc")}
+                        </div>
                       </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={mcpGateway.running}
-                      onChange={(e) => {
-                        void remoteApi
-                          .setMcpGatewayEnabled(e.target.checked)
-                          .then((next) => setMcpGateway(next))
-                          .catch(() => {});
-                      }}
-                    />
-                  </label>
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("mcpHost.gatewayAllowOperateTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("mcpHost.gatewayAllowOperateDesc")}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={mcpGateway.allow_agent_operate}
-                      onChange={(e) => {
-                        void remoteApi
-                          .setMcpAllowOperate(e.target.checked)
-                          .then((next) => setMcpGateway(next))
-                          .catch(() => {});
-                      }}
-                    />
-                  </label>
+                      <input
+                        type="checkbox"
+                        checked={mcpGateway.allow_agent_operate}
+                        onChange={(e) => {
+                          void remoteApi
+                            .setMcpAllowOperate(e.target.checked)
+                            .then((next) => setMcpGateway(next))
+                            .catch(() => {});
+                        }}
+                      />
+                    </label>
+                  </div>
                   <div
                     style={{
                       display: "flex",
@@ -3773,6 +3849,115 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     />
                   </label>
 
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.smartClipPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.smartClipPrefDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stagePrefs.smartClipboardEnabled ?? true}
+                      onChange={(e) =>
+                        updateStagePrefs({ smartClipboardEnabled: e.target.checked })
+                      }
+                    />
+                  </label>
+
+                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
+                    const currentClipWin: SmartClipboardWindowMinutes =
+                      stagePrefs.smartClipboardWindowMinutes ?? 5;
+                    const clipWinOptions: Array<{
+                      minutes: SmartClipboardWindowMinutes;
+                      label: string;
+                    }> = [
+                      { minutes: 1, label: t("stage.smartClipWin1m") },
+                      { minutes: 5, label: t("stage.smartClipWin5m") },
+                      { minutes: 15, label: t("stage.smartClipWin15m") },
+                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.smartClipWindowTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.smartClipWindowDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.smartClipWindowTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {clipWinOptions.map((opt) => {
+                            const active = currentClipWin === opt.minutes;
+                            return (
+                              <button
+                                key={opt.minutes}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    smartClipboardWindowMinutes: opt.minutes,
+                                  });
+                                }}
+                                style={{
+                                  flex: "1 0 0px",
+                                  minWidth: 0,
+                                  height: 30,
+                                  borderRadius: 6,
+                                  border: active
+                                    ? "1px solid var(--border-subtle)"
+                                    : "1px solid transparent",
+                                  background: active ? "var(--bg-surface)" : "transparent",
+                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
+                                  fontSize: 12,
+                                  fontWeight: active ? 600 : 500,
+                                  cursor: "pointer",
+                                  boxShadow: active ? "var(--shadow-sm)" : "none",
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  padding: "0 6px",
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {isMobile && !isWebControllerRuntime() && (
                     <label
                       style={{
@@ -3990,107 +4175,77 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   </div>
 
-                  {!isWebControllerRuntime() && (
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        cursor: "pointer",
-                      }}
-                    >
+                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                    {!isWebControllerRuntime() && (
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefSystemKeyGrabTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("stage.prefSystemKeyGrabDesc")}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={stagePrefs.captureSystemShortcuts}
+                          onChange={(e) =>
+                            updateStagePrefs({ captureSystemShortcuts: e.target.checked })
+                          }
+                        />
+                      </label>
+                    )}
+
+                    <label style={desktopToggleTileStyle}>
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefSystemKeyGrabTitle")}
+                          {t("stage.prefTrackpadPassthroughTitle")}
                         </div>
                         <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("stage.prefSystemKeyGrabDesc")}
+                          {t("stage.prefTrackpadPassthroughDesc")}
                         </div>
                       </div>
                       <input
                         type="checkbox"
-                        checked={stagePrefs.captureSystemShortcuts}
+                        checked={stagePrefs.trackpadGesturePassthrough}
                         onChange={(e) =>
-                          updateStagePrefs({ captureSystemShortcuts: e.target.checked })
+                          updateStagePrefs({ trackpadGesturePassthrough: e.target.checked })
                         }
                       />
                     </label>
-                  )}
 
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefTrackpadPassthroughTitle")}
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefDoubleTapCtrlTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("stage.prefDoubleTapCtrlDesc")}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefTrackpadPassthroughDesc")}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={stagePrefs.trackpadGesturePassthrough}
-                      onChange={(e) =>
-                        updateStagePrefs({ trackpadGesturePassthrough: e.target.checked })
-                      }
-                    />
-                  </label>
+                      <input
+                        type="checkbox"
+                        checked={stagePrefs.doubleTapCtrlUnlock}
+                        onChange={(e) => updateStagePrefs({ doubleTapCtrlUnlock: e.target.checked })}
+                      />
+                    </label>
 
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefDoubleTapCtrlTitle")}
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefDoubleTapEscTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("stage.prefDoubleTapEscDesc")}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefDoubleTapCtrlDesc")}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={stagePrefs.doubleTapCtrlUnlock}
-                      onChange={(e) => updateStagePrefs({ doubleTapCtrlUnlock: e.target.checked })}
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefDoubleTapEscTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefDoubleTapEscDesc")}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={stagePrefs.doubleTapEscExit}
-                      onChange={(e) => updateStagePrefs({ doubleTapEscExit: e.target.checked })}
-                    />
-                  </label>
+                      <input
+                        type="checkbox"
+                        checked={stagePrefs.doubleTapEscExit}
+                        onChange={(e) => updateStagePrefs({ doubleTapEscExit: e.target.checked })}
+                      />
+                    </label>
+                  </div>
 
                   <div
                     style={{

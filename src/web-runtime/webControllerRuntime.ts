@@ -90,6 +90,28 @@ const WEB_EVENT_NAME = "kuku:web-host-event";
 const SSO_STORAGE_KEY = "kuku.web.v1.pending_app_sso";
 const CHUNK_BYTES = 256 * 1024;
 
+const webClipboardState = {
+  initialized: false,
+  listenersAttached: false,
+  lastText: "",
+  seq: 0,
+  updatedAtMs: 0,
+};
+
+function ensureWebClipboardListeners(): void {
+  if (webClipboardState.listenersAttached || typeof window === "undefined") {
+    return;
+  }
+  webClipboardState.listenersAttached = true;
+  const markCopied = () => {
+    webClipboardState.initialized = true;
+    webClipboardState.seq += 1;
+    webClipboardState.updatedAtMs = Date.now();
+  };
+  window.addEventListener("copy", markCopied, true);
+  window.addEventListener("cut", markCopied, true);
+}
+
 // =============================================================================
 // 1. In-Browser Host Event Bus & Diagnostic Ring Buffer
 // =============================================================================
@@ -538,6 +560,7 @@ function ensureSignalSocketConnected(): void {
         payload: {
           access_token: sess.access_token,
           controller_device_id: dev.device_id,
+          ext_proto_ver: 1,
         },
       })
     );
@@ -583,6 +606,11 @@ function ensureSignalSocketConnected(): void {
             by: String(p.reason ?? "remote"),
           });
         }
+      } else if (t === "krp_extension" && Boolean(p.must_understand)) {
+        pushWebDiag(
+          "WARN",
+          `Ignored unsupported must_understand signal extension '${String(p.schema ?? "unknown")}'`
+        );
       }
     } catch {
       // ignore malformed signal text
@@ -2984,8 +3012,12 @@ export async function webInvoke<T>(
     }
 
     case "write_local_clipboard_text": {
+      const txt = String(args.text ?? "");
+      webClipboardState.lastText = txt;
+      webClipboardState.seq += 1;
+      webClipboardState.updatedAtMs = Date.now();
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(String(args.text ?? ""));
+        await navigator.clipboard.writeText(txt);
       }
       return undefined as unknown as T;
     }
@@ -3018,6 +3050,7 @@ export async function webInvoke<T>(
       return [] as unknown as T;
 
     case "read_local_clipboard_bundle": {
+      ensureWebClipboardListeners();
       let text = "";
       if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
         try {
@@ -3026,19 +3059,42 @@ export async function webInvoke<T>(
           text = "";
         }
       }
+      if (text && text !== webClipboardState.lastText) {
+        if (webClipboardState.initialized) {
+          webClipboardState.seq += 1;
+          webClipboardState.updatedAtMs = Date.now();
+        } else {
+          webClipboardState.initialized = true;
+          webClipboardState.seq = 1;
+        }
+        webClipboardState.lastText = text;
+      } else if (!webClipboardState.initialized) {
+        webClipboardState.initialized = true;
+        webClipboardState.lastText = text;
+      }
+      const updatedAtMs = webClipboardState.updatedAtMs;
+      const ageMs = updatedAtMs > 0 ? Math.max(0, Date.now() - updatedAtMs) : null;
       return {
         kind: text ? "text" : "empty",
         text,
         files: [],
-        seq: 0,
+        seq: webClipboardState.seq,
+        updated_at_ms: updatedAtMs,
+        age_ms: ageMs,
       } as unknown as T;
     }
 
     case "write_local_clipboard_files":
       return { written: 0, seq: 0 } as unknown as T;
 
-    case "get_remote_clipboard_bundle":
-      return { kind: "empty", text: "", files: [], seq: 0 } as unknown as T;
+    case "get_remote_clipboard_bundle": {
+      const hostId = String(args.hostId ?? "");
+      const targetId = String(args.targetId ?? "display-0");
+      if (!hostId) {
+        return { kind: "empty", text: "", files: [], seq: 0 } as unknown as T;
+      }
+      return (await callWorker("get_clipboard_bundle", { hostId, targetId })) as unknown as T;
+    }
 
     case "stage_remote_clipboard_files":
       return "" as unknown as T;

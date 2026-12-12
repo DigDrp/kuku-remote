@@ -17,6 +17,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
+import com.kukuvm.remote.KukuClipboardBridge
 import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
 
@@ -55,6 +56,11 @@ class ControllerBiometricArgs {
 }
 
 @InvokeArg
+class ControllerClipboardArgs {
+    var text: String = ""
+}
+
+@InvokeArg
 class PinShortcutArgs {
     var shortcutId: String = ""
     lateinit var shortLabel: String
@@ -72,6 +78,7 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
         super.load(webView)
         runCatching { activity.getExternalFilesDir("diagnostics")?.mkdirs() }
         KukuWindowInsetsBridge.attach(activity, webView)
+        KukuClipboardBridge.attach(activity)
     }
 
     @Command
@@ -217,6 +224,23 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
             ret.put("permissionRequired", res.permissionRequired)
             ret.put("supported", res.supported)
             invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun getSystemClipboard(invoke: Invoke) {
+        activity.runOnUiThread {
+            val snap = KukuClipboardBridge.readSnapshot(activity)
+            invoke.resolve(KukuClipboardBridge.snapshotToJs(snap))
+        }
+    }
+
+    @Command
+    fun setSystemClipboard(invoke: Invoke) {
+        val text = invoke.parseArgs(ControllerClipboardArgs::class.java).text
+        activity.runOnUiThread {
+            val snap = KukuClipboardBridge.writeText(activity, text)
+            invoke.resolve(KukuClipboardBridge.snapshotToJs(snap, ok = true))
         }
     }
 }

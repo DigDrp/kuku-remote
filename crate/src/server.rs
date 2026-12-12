@@ -36,6 +36,27 @@ use crate::ws::{
     client_ws_connect_with_caps, try_pop_ws_frame_stateful, write_ws_frame,
 };
 
+/// Atomically increments `cell` up to `u8::MAX`, returning the post-increment value.
+/// Uses `compare_exchange_weak` so both Rust `< 1.100` and Rust `1.100+` compile warning-free.
+fn saturating_inc_atomic_u8(cell: &std::sync::atomic::AtomicU8) -> u8 {
+    let mut cur = cell.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(1);
+        if next == cur {
+            return next;
+        }
+        match cell.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Returns `true` when `ip` belongs to a host-local loopback, RFC1918 private LAN, link-local,
 /// or IPv6 ULA subnet (after unwrapping IPv4-mapped IPv6 `::ffff:a.b.c.d` addresses).
 /// Returns `false` for public WAN IPs, unspecified `0.0.0.0`/`::`, and Carrier-Grade NAT (`100.64.0.0/10`).
@@ -349,6 +370,13 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 static HOST_RECONNECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Invalidates all previously minted 15-minute `reconnect_ticket`s on this host (used when the
@@ -604,6 +632,15 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         self.get_clipboard(target_id)
             .ok()
             .map(|t| (Some(t), Vec::new(), 0))
+    }
+    /// Queries unified clipboard bundle `(text, files, seq, updated_at_ms)` from the controlled host OS.
+    /// `updated_at_ms` is epoch milliseconds when the clipboard last changed on the host (`0` when unknown).
+    fn get_clipboard_bundle_with_meta(
+        &self,
+        target_id: &str,
+    ) -> Option<(Option<String>, Vec<ClipboardFileItem>, u64, u64)> {
+        self.get_clipboard_bundle(target_id)
+            .map(|(text, files, seq)| (text, files, seq, 0))
     }
     /// Stages remote file paths into the controlled host OS file clipboard so `Ctrl+V`/`Cmd+V` pastes them.
     fn stage_clipboard_files(
@@ -2112,7 +2149,8 @@ pub fn spawn_krp_host_server(
                         peer_addr.ip()
                     }
                 };
-                let is_lan = is_lan_or_private_ip(peer_ip);
+                let is_lan = peer_ip.is_loopback()
+                    || crate::discovery::is_endpoint_on_local_lan(&peer_ip.to_string(), false);
                 if backend.is_lan_only_mode() && !is_lan {
                     continue;
                 }
@@ -2954,35 +2992,83 @@ impl SharedStreamHub {
                     pending_async_polls = 0;
                 }
 
+                struct SharedEncodeStepOut {
+                    encoder: Option<VideoToolboxH264Encoder>,
+                    enc_err: Option<(u32, u32, String)>,
+                    units: Vec<SharedEncodedVideoUnit>,
+                    unchanged: bool,
+                    cap_seq: u32,
+                }
+
                 let b_clone = Arc::clone(&backend);
                 let tid_clone = target_id.clone();
                 let mut enc_take = encoder.take();
 
-                let job = tokio::task::spawn_blocking(move || {
+                let job = tokio::task::spawn_blocking(move || -> SharedEncodeStepOut {
                     let t_cap = Instant::now();
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
                         if let Some(ref mut enc) = enc_take {
                             match Self::poll_delayed_encoder_units(enc, 0) {
                                 Ok(units) if !units.is_empty() => {
-                                    return (enc_take, false, units, false, prev_cap_seq);
+                                    return SharedEncodeStepOut {
+                                        encoder: enc_take,
+                                        enc_err: None,
+                                        units,
+                                        unchanged: false,
+                                        cap_seq: prev_cap_seq,
+                                    };
                                 }
                                 Ok(_) => {}
-                                Err(_) => return (None, true, Vec::new(), false, prev_cap_seq),
+                                Err(e) => {
+                                    return SharedEncodeStepOut {
+                                        encoder: None,
+                                        enc_err: Some((0, 0, e)),
+                                        units: Vec::new(),
+                                        unchanged: false,
+                                        cap_seq: prev_cap_seq,
+                                    };
+                                }
                             }
                         }
-                        return (enc_take, false, Vec::new(), false, prev_cap_seq);
+                        return SharedEncodeStepOut {
+                            encoder: enc_take,
+                            enc_err: None,
+                            units: Vec::new(),
+                            unchanged: false,
+                            cap_seq: prev_cap_seq,
+                        };
                     };
                     if s == prev_cap_seq && !eff_force_kf {
                         if let Some(ref mut enc) = enc_take {
                             match Self::poll_delayed_encoder_units(enc, rot) {
                                 Ok(units) if !units.is_empty() => {
-                                    return (enc_take, false, units, false, s);
+                                    return SharedEncodeStepOut {
+                                        encoder: enc_take,
+                                        enc_err: None,
+                                        units,
+                                        unchanged: false,
+                                        cap_seq: s,
+                                    };
                                 }
                                 Ok(_) => {}
-                                Err(_) => return (None, true, Vec::new(), false, s),
+                                Err(e) => {
+                                    return SharedEncodeStepOut {
+                                        encoder: None,
+                                        enc_err: Some((w, h, e)),
+                                        units: Vec::new(),
+                                        unchanged: false,
+                                        cap_seq: s,
+                                    };
+                                }
                             }
                         }
-                        return (enc_take, false, Vec::new(), true, s);
+                        return SharedEncodeStepOut {
+                            encoder: enc_take,
+                            enc_err: None,
+                            units: Vec::new(),
+                            unchanged: true,
+                            cap_seq: s,
+                        };
                     }
                     let capture_tenths_ms = b_clone
                         .last_capture_tenths_ms(&tid_clone)
@@ -2990,17 +3076,33 @@ impl SharedStreamHub {
                     let t_enc = Instant::now();
                     let (ew, eh) = crate::h264_vt::compute_scaled_even_dims(w, h, max_h);
                     if enc_take.is_none() {
-                        enc_take = VideoToolboxH264Encoder::new_with_codec(
+                        match VideoToolboxH264Encoder::new_with_codec(
                             ew,
                             eh,
                             encoder_fps,
                             target_bps,
                             want_hevc,
-                        )
-                        .ok();
+                        ) {
+                            Ok(new_enc) => enc_take = Some(new_enc),
+                            Err(e) => {
+                                return SharedEncodeStepOut {
+                                    encoder: None,
+                                    enc_err: Some((w, h, e)),
+                                    units: Vec::new(),
+                                    unchanged: false,
+                                    cap_seq: s,
+                                };
+                            }
+                        }
                     }
                     let Some(ref mut enc) = enc_take else {
-                        return (None, true, Vec::new(), false, s);
+                        return SharedEncodeStepOut {
+                            encoder: None,
+                            enc_err: Some((w, h, "encoder unavailable".into())),
+                            units: Vec::new(),
+                            unchanged: false,
+                            cap_seq: s,
+                        };
                     };
                     let out_codec = if enc.is_hevc() {
                         VideoFrameCodec::HevcAnnexB
@@ -3051,24 +3153,62 @@ impl SharedStreamHub {
                                     });
                                 }
                             }
-                            (enc_take, false, units, false, s)
+                            SharedEncodeStepOut {
+                                encoder: enc_take,
+                                enc_err: None,
+                                units,
+                                unchanged: false,
+                                cap_seq: s,
+                            }
                         }
-                        Ok(_) => (enc_take, false, Vec::new(), true, s),
-                        Err(_) => (None, true, Vec::new(), false, s),
+                        Ok(_) => SharedEncodeStepOut {
+                            encoder: enc_take,
+                            enc_err: None,
+                            units: Vec::new(),
+                            unchanged: true,
+                            cap_seq: s,
+                        },
+                        Err(e) => SharedEncodeStepOut {
+                            encoder: None,
+                            enc_err: Some((w, h, e)),
+                            units: Vec::new(),
+                            unchanged: false,
+                            cap_seq: s,
+                        },
                     }
                 })
                 .await;
 
                 match job {
-                    Ok((ret_enc, fatal_err, units, unchanged, cap_seq)) => {
+                    Ok(SharedEncodeStepOut {
+                        encoder: ret_enc,
+                        enc_err,
+                        units,
+                        unchanged,
+                        cap_seq,
+                    }) => {
                         encoder = ret_enc;
                         encoder_hevc = encoder.as_ref().is_some_and(|e| e.is_hevc());
-                        if fatal_err {
+                        if let Some((err_w, err_h, err_msg)) = enc_err {
+                            if consecutive_enc_errors == 0 {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "video.encoder",
+                                    &format!("h264 encoder error ({err_w}x{err_h}): {err_msg}"),
+                                );
+                            }
                             pending_async_polls = 0;
                             last_captured_seq = cap_seq;
                             consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
                             encoder = None;
                             if consecutive_enc_errors >= 8 {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Error,
+                                    "video.encoder",
+                                    &format!(
+                                        "h264 encoder failed {consecutive_enc_errors} consecutive times on {target_id} ({err_w}x{err_h}), falling back to software stream: {err_msg}"
+                                    ),
+                                );
                                 let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(st) = guard.get_mut(&target_id) {
                                     st.sw_h264_failed = true;
@@ -3202,6 +3342,7 @@ impl SharedStreamHub {
         if let Some(notify) = backend.frame_notify() {
             notify.notify_waiters();
         }
+        self.worker_notify.notify_waiters();
         self.worker_notify.notify_one();
         self.frame_notify.notify_waiters();
     }
@@ -3391,7 +3532,6 @@ async fn serve_krp_ws_stream(
         WsStream::Udp(u) => Some(u.peer_addr),
         _ => None,
     };
-    let is_udp_stream_transport = udp_stream_peer_addr.is_some();
     let (mut reader, mut writer) = tokio::io::split(raw_stream);
     let mut chunk = [0u8; 32 * 1024];
     let mut rx_frag: Option<(u8, Vec<u8>)> = None;
@@ -3458,10 +3598,14 @@ async fn serve_krp_ws_stream(
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
     let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
     let mut last_loss_pli_dedup: Option<Instant> = None;
-    let mut udp_demote_strikes: u8 = 0;
-    let mut any_udp_frame_acked = false;
+    let udp_demote_strikes = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let writer_udp_demote_strikes = Arc::clone(&udp_demote_strikes);
+    let any_udp_frame_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_any_udp_acked = Arc::clone(&any_udp_frame_acked);
     let first_udp_sent_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let writer_first_udp_seq = Arc::clone(&first_udp_sent_seq);
+    let autonomous_udp_demote_kf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_autonomous_demote_kf = Arc::clone(&autonomous_udp_demote_kf);
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_sent_audio_seq: u32 = 0;
     let mut auto_clipboard_enabled = false;
@@ -3501,6 +3645,7 @@ async fn serve_krp_ws_stream(
         let mut primary_lane_tx_opt = Some(primary_lane_tx);
         let mut media_pool_tx_opt = Some(media_pool_tx);
         let mut udp_video_demoted_until: Option<Instant> = None;
+        let mut first_udp_sent_at: Option<Instant> = None;
         let mut pending_video: Option<ServerVideoOutbound> = None;
         let mut video_ready_at = tokio::time::Instant::now();
         let mut sealed_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
@@ -3545,6 +3690,7 @@ async fn serve_krp_ws_stream(
                 WriterAction::Ctrl(ServerCtrlOutbound::DemoteUdpVideo { duration }) => {
                     udp_video_demoted_until = Some(Instant::now() + duration);
                     writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+                    first_udp_sent_at = None;
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
                     drop(primary_lane_tx_opt.take());
@@ -3622,6 +3768,20 @@ async fn serve_krp_ws_stream(
                     }
                     let pkt_len = v.payload.len();
                     let t_send = Instant::now();
+                    if writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                        first_udp_sent_at = None;
+                    }
+                    if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                        && first_udp_sent_at
+                            .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
+                    {
+                        first_udp_sent_at = None;
+                        writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+                        let _ = saturating_inc_atomic_u8(&writer_udp_demote_strikes);
+                        udp_video_demoted_until = Some(t_send + Duration::from_secs(30));
+                        writer_autonomous_demote_kf
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let udp_video_ok = udp_video_demoted_until.is_none_or(|until| t_send >= until);
                     let sent_over_udp = match active_udp_handle {
                         Some(ref uh) if udp_video_ok && uh.is_active() => {
@@ -3643,13 +3803,17 @@ async fn serve_krp_ws_stream(
                             v.payload[18],
                             v.payload[19],
                         ]);
-                        if inner_hdr_seq > 0 {
-                            let _ = writer_first_udp_seq.compare_exchange(
-                                0,
-                                inner_hdr_seq,
-                                std::sync::atomic::Ordering::Relaxed,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                        if inner_hdr_seq > 0
+                            && writer_first_udp_seq
+                                .compare_exchange(
+                                    0,
+                                    inner_hdr_seq,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            first_udp_sent_at = Some(t_send);
                         }
                     }
                     let mut sent_over_media_lane = false;
@@ -3730,6 +3894,20 @@ async fn serve_krp_ws_stream(
                     if let Some(v) = pending_video.take() {
                         let pkt_len = v.payload.len();
                         let t_send = Instant::now();
+                        if writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                            first_udp_sent_at = None;
+                        }
+                        if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                            && first_udp_sent_at
+                                .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
+                        {
+                            first_udp_sent_at = None;
+                            writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+                            let _ = saturating_inc_atomic_u8(&writer_udp_demote_strikes);
+                            udp_video_demoted_until = Some(t_send + Duration::from_secs(30));
+                            writer_autonomous_demote_kf
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let udp_video_ok =
                             udp_video_demoted_until.is_none_or(|until| t_send >= until);
                         let sent_over_udp = match active_udp_handle {
@@ -3754,13 +3932,17 @@ async fn serve_krp_ws_stream(
                                 shared_payload[18],
                                 shared_payload[19],
                             ]);
-                            if inner_hdr_seq > 0 {
-                                let _ = writer_first_udp_seq.compare_exchange(
-                                    0,
-                                    inner_hdr_seq,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                            if inner_hdr_seq > 0
+                                && writer_first_udp_seq
+                                    .compare_exchange(
+                                        0,
+                                        inner_hdr_seq,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                first_udp_sent_at = Some(t_send);
                             }
                         }
                         if !sent_over_udp
@@ -3970,12 +4152,10 @@ async fn serve_krp_ws_stream(
                                 && first_udp_seq > 0
                                 && ack.acked_seq >= first_udp_seq
                             {
-                                any_udp_frame_acked = true;
+                                any_udp_frame_acked
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
                             }
-                            if !is_udp_stream_transport
-                                && ack.requests_keyframe()
-                                && ack.has_udp_loss_hint()
-                            {
+                            if ack.requests_keyframe() && ack.has_udp_loss_hint() {
                                 let is_dup = last_loss_pli_dedup.is_some_and(|prev_at| {
                                     now_ack.saturating_duration_since(prev_at)
                                         < Duration::from_millis(120)
@@ -3990,14 +4170,22 @@ async fn serve_krp_ws_stream(
                                     } else {
                                         udp_loss_pli_window = (now_ack, 1);
                                     }
-                                    let required_strikes = if any_udp_frame_acked { 4 } else { 2 };
+                                    let required_strikes = if any_udp_frame_acked
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        4
+                                    } else {
+                                        2
+                                    };
                                     if udp_loss_pli_window.1 >= required_strikes {
                                         udp_loss_pli_window.1 = 0;
-                                        any_udp_frame_acked = false;
+                                        any_udp_frame_acked
+                                            .store(false, std::sync::atomic::Ordering::Relaxed);
                                         first_udp_sent_seq
                                             .store(0, std::sync::atomic::Ordering::Relaxed);
-                                        udp_demote_strikes = udp_demote_strikes.saturating_add(1);
-                                        let cooldown = match udp_demote_strikes {
+                                        let next_strikes =
+                                            saturating_inc_atomic_u8(&udp_demote_strikes);
+                                        let cooldown = match next_strikes {
                                             1 => Duration::from_secs(15),
                                             2 => Duration::from_secs(45),
                                             _ => Duration::from_secs(120),
@@ -4191,12 +4379,10 @@ async fn serve_krp_ws_stream(
                                     && first_udp_seq > 0
                                     && ack.acked_seq >= first_udp_seq
                                 {
-                                    any_udp_frame_acked = true;
+                                    any_udp_frame_acked
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                if !is_udp_stream_transport
-                                    && ack.requests_keyframe()
-                                    && ack.has_udp_loss_hint()
-                                {
+                                if ack.requests_keyframe() && ack.has_udp_loss_hint() {
                                     let is_dup = last_loss_pli_dedup.is_some_and(|prev_at| {
                                         now_ack.saturating_duration_since(prev_at)
                                             < Duration::from_millis(120)
@@ -4211,16 +4397,22 @@ async fn serve_krp_ws_stream(
                                         } else {
                                             udp_loss_pli_window = (now_ack, 1);
                                         }
-                                        let required_strikes =
-                                            if any_udp_frame_acked { 4 } else { 2 };
+                                        let required_strikes = if any_udp_frame_acked
+                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            4
+                                        } else {
+                                            2
+                                        };
                                         if udp_loss_pli_window.1 >= required_strikes {
                                             udp_loss_pli_window.1 = 0;
-                                            any_udp_frame_acked = false;
+                                            any_udp_frame_acked
+                                                .store(false, std::sync::atomic::Ordering::Relaxed);
                                             first_udp_sent_seq
                                                 .store(0, std::sync::atomic::Ordering::Relaxed);
-                                            udp_demote_strikes =
-                                                udp_demote_strikes.saturating_add(1);
-                                            let cooldown = match udp_demote_strikes {
+                                            let next_strikes =
+                                                saturating_inc_atomic_u8(&udp_demote_strikes);
+                                            let cooldown = match next_strikes {
                                                 1 => Duration::from_secs(15),
                                                 2 => Duration::from_secs(45),
                                                 _ => Duration::from_secs(120),
@@ -4537,7 +4729,7 @@ async fn serve_krp_ws_stream(
                         prev_rgb565 = None;
                         h264_failed = false;
                         last_sent_cursor = None;
-                        any_udp_frame_acked = false;
+                        any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                         udp_loss_pli_window.1 = 0;
                         last_loss_pli_dedup = None;
@@ -4547,7 +4739,7 @@ async fn serve_krp_ws_stream(
                         qos.force_keyframe = true;
                         qos.set_fps_cap(target_stream_fps);
                         if let Some(ref tid) = subscribed_target {
-                            if did_subscribe_stream {
+                            if !did_subscribe_stream {
                                 stream_hub.reset_subscriber_for_resubscribe(
                                     &backend,
                                     &session_id,
@@ -4577,6 +4769,17 @@ async fn serve_krp_ws_stream(
         }
 
         if authenticated {
+            if autonomous_udp_demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                qos.force_keyframe = true;
+                next_frame_at = tokio::time::Instant::now();
+                if let Some(ref tid) = subscribed_target {
+                    backend.request_h264_keyframe(tid);
+                }
+                for st in extra_stream_slots.values_mut() {
+                    st.force_keyframe = true;
+                    backend.request_h264_keyframe(&st.target_id);
+                }
+            }
             let cur_id_epoch = backend.host_identity_epoch();
             if cur_id_epoch != last_identity_epoch {
                 last_identity_epoch = cur_id_epoch;
@@ -4600,10 +4803,21 @@ async fn serve_krp_ws_stream(
                 {
                     subscribed_target = fresh_targets.first().map(|t| t.id.clone());
                     last_sent_seq = 0;
+                    h264_failed = false;
                     if let Some(h) = encode_task.take() {
                         h.abort();
                     }
                     prev_rgb565 = None;
+                    if let Some(ref next_tid) = subscribed_target {
+                        stream_hub.reset_subscriber_for_resubscribe(
+                            &backend,
+                            &session_id,
+                            next_tid,
+                            target_stream_fps,
+                        );
+                    } else {
+                        stream_hub.remove_subscriber_key(&session_id);
+                    }
                 }
                 if explicit_input_target
                     .as_ref()
@@ -4629,6 +4843,19 @@ async fn serve_krp_ws_stream(
                     send_ctrl!(ServerCtrlOutbound::Text(json));
                 }
             }
+            let active_audio_tid = subscribed_target
+                .as_deref()
+                .or_else(|| extra_stream_slots.values().next().map(|s| s.target_id.as_str()));
+            if let Some(audio_tid) = active_audio_tid {
+                for _ in 0..6 {
+                    let Some((aseq, apkt)) = backend.next_audio_frame(audio_tid, last_sent_audio_seq)
+                    else {
+                        break;
+                    };
+                    last_sent_audio_seq = aseq;
+                    send_ctrl!(ServerCtrlOutbound::Audio(apkt));
+                }
+            }
             if let Some(ref tid) = subscribed_target {
                 if last_cursor_poll.elapsed() >= Duration::from_millis(15) {
                     last_cursor_poll = Instant::now();
@@ -4640,14 +4867,6 @@ async fn serve_krp_ws_stream(
                         last_sent_cursor = Some(cur_shape);
                     }
                 }
-                for _ in 0..6 {
-                    let Some((aseq, apkt)) = backend.next_audio_frame(tid, last_sent_audio_seq)
-                    else {
-                        break;
-                    };
-                    last_sent_audio_seq = aseq;
-                    send_ctrl!(ServerCtrlOutbound::Audio(apkt));
-                }
                 if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(550) {
                     last_clipboard_poll = Instant::now();
                     let b = Arc::clone(&backend);
@@ -4656,9 +4875,11 @@ async fn serve_krp_ws_stream(
                     let tx = async_rpc_tx.clone();
                     let epoch_before = clip_cache.lock().map(|g| g.write_epoch).unwrap_or(0);
                     tokio::spawn(async move {
-                        if let Ok(Some((text_opt, files, seq))) =
-                            tokio::task::spawn_blocking(move || b.get_clipboard_bundle(&tid_clone))
-                                .await
+                        if let Ok(Some((text_opt, files, seq, updated_at_ms))) =
+                            tokio::task::spawn_blocking(move || {
+                                b.get_clipboard_bundle_with_meta(&tid_clone)
+                            })
+                            .await
                         {
                             let text = text_opt.unwrap_or_default();
                             if (!text.is_empty() || !files.is_empty()) && text.len() <= 256 * 1024 {
@@ -4680,6 +4901,13 @@ async fn serve_krp_ws_stream(
                                     })
                                     .unwrap_or(false);
                                 if should_push {
+                                    let now_ms = now_ms_u64();
+                                    let eff_updated_at = if updated_at_ms > 0 {
+                                        updated_at_ms
+                                    } else {
+                                        now_ms
+                                    };
+                                    let age_ms = Some(now_ms.saturating_sub(eff_updated_at));
                                     let kind = Some(infer_clipboard_kind(&text, &files));
                                     let _ = tx.send((
                                         None,
@@ -4689,6 +4917,8 @@ async fn serve_krp_ws_stream(
                                             files,
                                             kind,
                                             seq,
+                                            updated_at_ms: eff_updated_at,
+                                            age_ms,
                                         }],
                                     ));
                                 }
@@ -5401,12 +5631,10 @@ async fn serve_krp_ws_stream(
                                     && first_udp_seq > 0
                                     && ack.acked_seq >= first_udp_seq
                                 {
-                                    any_udp_frame_acked = true;
+                                    any_udp_frame_acked
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                if !is_udp_stream_transport
-                                    && ack.requests_keyframe()
-                                    && ack.has_udp_loss_hint()
-                                {
+                                if ack.requests_keyframe() && ack.has_udp_loss_hint() {
                                     let is_dup = last_loss_pli_dedup.is_some_and(|prev_at| {
                                         now_ack.saturating_duration_since(prev_at)
                                             < Duration::from_millis(120)
@@ -5421,16 +5649,22 @@ async fn serve_krp_ws_stream(
                                         } else {
                                             udp_loss_pli_window = (now_ack, 1);
                                         }
-                                        let required_strikes =
-                                            if any_udp_frame_acked { 4 } else { 2 };
+                                        let required_strikes = if any_udp_frame_acked
+                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            4
+                                        } else {
+                                            2
+                                        };
                                         if udp_loss_pli_window.1 >= required_strikes {
                                             udp_loss_pli_window.1 = 0;
-                                            any_udp_frame_acked = false;
+                                            any_udp_frame_acked
+                                                .store(false, std::sync::atomic::Ordering::Relaxed);
                                             first_udp_sent_seq
                                                 .store(0, std::sync::atomic::Ordering::Relaxed);
-                                            udp_demote_strikes =
-                                                udp_demote_strikes.saturating_add(1);
-                                            let cooldown = match udp_demote_strikes {
+                                            let next_strikes =
+                                                saturating_inc_atomic_u8(&udp_demote_strikes);
+                                            let cooldown = match next_strikes {
                                                 1 => Duration::from_secs(15),
                                                 2 => Duration::from_secs(45),
                                                 _ => Duration::from_secs(120),
@@ -5563,6 +5797,7 @@ async fn serve_krp_ws_stream(
                             send_ctrl!(ServerCtrlOutbound::Binary(pkt));
                         }
                         crate::pty::PtyOutboundEvent::OscClipboard { term_id, text } => {
+                            let ts = now_ms_u64();
                             if let Ok(json) = serialize_rpc_reply(
                                 &KrpRpcMessage::ClipboardData {
                                     target_id: term_id,
@@ -5570,6 +5805,8 @@ async fn serve_krp_ws_stream(
                                     files: Vec::new(),
                                     kind: Some("text".into()),
                                     seq: 0,
+                                    updated_at_ms: ts,
+                                    age_ms: Some(0),
                                 },
                                 None,
                             ) {
@@ -6128,13 +6365,35 @@ fn attach_newly_authenticated_session(
                 if !verified {
                     return;
                 }
+                let (lane_dead_tx, mut lane_dead_rx) = watch::channel(false);
                 tokio::spawn(async move {
                     let mut drain = [0u8; 1024];
-                    while let Ok(n) = m_reader.read(&mut drain).await {
-                        if n == 0 {
+                    loop {
+                        let mut saw_close = false;
+                        loop {
+                            match try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag) {
+                                Ok(Some(WsFrame::Close)) | Err(_) => {
+                                    saw_close = true;
+                                    break;
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                            }
+                        }
+                        if saw_close {
                             break;
                         }
+                        match m_reader.read(&mut drain).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                m_rx_buf.extend_from_slice(&drain[..n]);
+                                if m_rx_buf.len() > 64 * 1024 {
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    let _ = lane_dead_tx.send(true);
                 });
                 let mut own_primary_rx = if lane_idx == 0 {
                     lane_rx_shared
@@ -6163,13 +6422,16 @@ fn attach_newly_authenticated_session(
                     }
                 }
                 lane_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _guard = LaneCountGuard {
+                let lane_guard = LaneCountGuard {
                     counter: lane_counter,
                     pool: Arc::clone(&lane_rx_shared),
                     is_primary: is_primary_lane,
                 };
                 let mut lane_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
                 loop {
+                    if *lane_dead_rx.borrow() {
+                        break;
+                    }
                     let next_frame = if let Some(ref mut p_rx) = own_primary_rx {
                         if let Ok(ready) = p_rx.try_recv() {
                             Some(ready)
@@ -6186,6 +6448,7 @@ fn attach_newly_authenticated_session(
                                 .store(true, std::sync::atomic::Ordering::Release);
                             let got = tokio::select! {
                                 biased;
+                                _ = lane_dead_rx.changed() => None,
                                 pf = p_rx.recv() => pf,
                                 sf = async {
                                     let mut rx_guard = lane_rx_shared.spill_rx.lock().await;
@@ -6198,12 +6461,21 @@ fn attach_newly_authenticated_session(
                             got
                         }
                     } else {
-                        let mut rx_guard = lane_rx_shared.spill_rx.lock().await;
-                        rx_guard.recv().await
+                        tokio::select! {
+                            biased;
+                            _ = lane_dead_rx.changed() => None,
+                            sf = async {
+                                let mut rx_guard = lane_rx_shared.spill_rx.lock().await;
+                                rx_guard.recv().await
+                            } => sf,
+                        }
                     };
                     let Some((f_seq, f_payload)) = next_frame else {
                         break;
                     };
+                    if *lane_dead_rx.borrow() {
+                        break;
+                    }
                     let pkt_len = f_payload.len();
                     let t_lane = Instant::now();
                     if host_media_tx
@@ -6216,15 +6488,24 @@ fn attach_newly_authenticated_session(
                     {
                         break;
                     }
-                    if write_ws_frame(&mut m_writer, 0x2, &lane_scratch, true)
-                        .await
-                        .is_err()
-                    {
+                    let write_ok = tokio::select! {
+                        biased;
+                        _ = lane_dead_rx.changed() => false,
+                        res = write_ws_frame(&mut m_writer, 0x2, &lane_scratch, true) => res.is_ok(),
+                    };
+                    if !write_ok {
                         break;
                     }
                     let _ = lane_sent_tx.send((f_seq, pkt_len, t_lane.elapsed()));
                 }
-                let _ = write_ws_frame(&mut m_writer, 0x8, &[], true).await;
+                drop(lane_guard);
+                if !*lane_dead_rx.borrow() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        write_ws_frame(&mut m_writer, 0x8, &[], true),
+                    )
+                    .await;
+                }
             });
         }
     }
@@ -6283,7 +6564,8 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::ListTargets
         | KrpRpcRequest::UnsubscribeStream
         | KrpRpcRequest::UnsubscribeStreamSlot { .. }
-        | KrpRpcRequest::SetStreamQuality { .. } => None,
+        | KrpRpcRequest::SetStreamQuality { .. }
+        | KrpRpcRequest::KrpExtension { .. } => None,
         KrpRpcRequest::SubscribeStream { .. }
         | KrpRpcRequest::CaptureThumbnail { .. }
         | KrpRpcRequest::InspectUiTree { .. }
@@ -7135,10 +7417,36 @@ async fn handle_rpc_text(
                         Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
                     *subscribed_target = Some(target_id.clone());
                     *active_input_target = Some(target_id.clone());
+                    if *auto_clipboard_enabled {
+                        let b_seed = Arc::clone(backend);
+                        let tid_seed = target_id.clone();
+                        let cache_seed = Arc::clone(last_pushed_clipboard);
+                        let epoch_seed = cache_seed.lock().map(|g| g.write_epoch).unwrap_or(0);
+                        tokio::task::spawn_blocking(move || {
+                            if let Some((text_opt, files, seq, _)) =
+                                b_seed.get_clipboard_bundle_with_meta(&tid_seed)
+                                && let Ok(mut g) = cache_seed.lock()
+                                && g.write_epoch == epoch_seed
+                                && g.fingerprint == ClipboardFingerprint::default()
+                            {
+                                g.fingerprint = ClipboardFingerprint {
+                                    seq,
+                                    text: text_opt.unwrap_or_default(),
+                                    files,
+                                };
+                            }
+                        });
+                    }
                     *client_accepts_hevc = accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
                     *client_accepts_h264 = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
                         || *client_accepts_hevc;
                     *last_sent_seq = 0;
+                    stream_hub.reset_subscriber_for_resubscribe(
+                        backend,
+                        session_id,
+                        &target_id,
+                        *target_stream_fps,
+                    );
                     backend.set_h264_fps(&target_id, *target_stream_fps);
                     let (qp_min, qp_max) = qos.h264_qp_bounds();
                     backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
@@ -7666,15 +7974,19 @@ async fn handle_rpc_text(
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             match tokio::task::spawn_blocking(move || {
-                if let Some((text_opt, files, seq)) = b.get_clipboard_bundle(&tid) {
-                    Ok((text_opt.unwrap_or_default(), files, seq))
+                if let Some((text_opt, files, seq, updated_at_ms)) =
+                    b.get_clipboard_bundle_with_meta(&tid)
+                {
+                    Ok((text_opt.unwrap_or_default(), files, seq, updated_at_ms))
                 } else {
-                    b.get_clipboard(&tid).map(|text| (text, Vec::new(), 0))
+                    b.get_clipboard(&tid).map(|text| (text, Vec::new(), 0, 0))
                 }
             })
             .await
             {
-                Ok(Ok((text, files, seq))) => {
+                Ok(Ok((text, files, seq, updated_at_ms))) => {
+                    let now_ms = now_ms_u64();
+                    let age_ms = (updated_at_ms > 0).then(|| now_ms.saturating_sub(updated_at_ms));
                     let kind = Some(infer_clipboard_kind(&text, &files));
                     vec![KrpRpcMessage::ClipboardData {
                         target_id,
@@ -7682,6 +7994,8 @@ async fn handle_rpc_text(
                         files,
                         kind,
                         seq,
+                        updated_at_ms,
+                        age_ms,
                     }]
                 }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
@@ -7742,10 +8056,14 @@ async fn handle_rpc_text(
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.get_clipboard_bundle(&tid)).await {
+            match tokio::task::spawn_blocking(move || b.get_clipboard_bundle_with_meta(&tid)).await
+            {
                 Ok(bundle_opt) => {
-                    let (text_opt, files, seq) = bundle_opt.unwrap_or((None, Vec::new(), 0));
+                    let (text_opt, files, seq, updated_at_ms) =
+                        bundle_opt.unwrap_or((None, Vec::new(), 0, 0));
                     let text = text_opt.unwrap_or_default();
+                    let now_ms = now_ms_u64();
+                    let age_ms = (updated_at_ms > 0).then(|| now_ms.saturating_sub(updated_at_ms));
                     let kind = Some(infer_clipboard_kind(&text, &files));
                     vec![KrpRpcMessage::ClipboardData {
                         target_id,
@@ -7753,6 +8071,8 @@ async fn handle_rpc_text(
                         files,
                         kind,
                         seq,
+                        updated_at_ms,
+                        age_ms,
                     }]
                 }
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -8354,14 +8674,26 @@ async fn handle_rpc_text(
             *auto_clipboard_enabled = enabled;
             if enabled
                 && let Some(ref tid) = *subscribed_target
-                && let Some((text_opt, files, seq)) = backend.get_clipboard_bundle(tid)
-                && let Ok(mut g) = last_pushed_clipboard.lock()
             {
-                g.fingerprint = ClipboardFingerprint {
-                    seq,
-                    text: text_opt.unwrap_or_default(),
-                    files,
-                };
+                let b_seed = Arc::clone(backend);
+                let tid_seed = tid.clone();
+                let epoch_before = last_pushed_clipboard
+                    .lock()
+                    .map(|g| g.write_epoch)
+                    .unwrap_or(0);
+                if let Ok(Some((text_opt, files, seq, _))) = tokio::task::spawn_blocking(move || {
+                    b_seed.get_clipboard_bundle_with_meta(&tid_seed)
+                })
+                .await
+                    && let Ok(mut g) = last_pushed_clipboard.lock()
+                    && g.write_epoch == epoch_before
+                {
+                    g.fingerprint = ClipboardFingerprint {
+                        seq,
+                        text: text_opt.unwrap_or_default(),
+                        files,
+                    };
+                }
             }
             vec![KrpRpcMessage::ActionOk {
                 action: "set_auto_clipboard".into(),
@@ -8437,20 +8769,12 @@ async fn handle_rpc_text(
             {
                 Ok(Ok(applied)) => {
                     // Align stream height ceiling to the newly applied PHYSICAL backing pixel
-                    // resolution (e.g. `2880x1800` or `3840x2160` for `2x` Retina HiDPI modes!)
-                    // so Retina HiDPI text renders 1:1 without secondary 1x downscaling blur!
-                    let short_edge = applied.pixel.0.min(applied.pixel.1).clamp(720, 2160);
-                    if (width > 0 && height > 0 || hi_dpi == Some(true))
-                        && applied.pixel.0.min(applied.pixel.1) >= 480
-                    {
-                        qos.apply_quality_preset(
-                            kuku_proto::StreamQualityPreset::Ultra,
-                            Some(short_edge),
-                            None,
-                        );
-                    } else {
-                        qos.apply_quality_preset(kuku_proto::StreamQualityPreset::Auto, None, None);
-                    }
+                    // resolution (including 16:10 4K+ `3840x2400` and 5K `5120x2880` 2x Retina)
+                    // while preserving `Original`, custom `manual_bitrate_bps`, and restoring
+                    // `Auto` when `hi_dpi: Some(false)` is explicitly toggled off.
+                    qos.apply_display_resolution_qos(width, height, hi_dpi, &applied);
+                    let (qp_min, qp_max) = qos.h264_qp_bounds();
+                    backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
                     backend.request_h264_keyframe(&target_id);
                     let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
                     let perm_suffix = if permanent { " [permanent]" } else { "" };
@@ -9607,6 +9931,23 @@ async fn handle_rpc_text(
                     code: "internal".into(),
                     message: e.to_string(),
                 }],
+            }
+        }
+        KrpRpcRequest::KrpExtension {
+            schema,
+            must_understand,
+            ..
+        } => {
+            if must_understand {
+                vec![KrpRpcMessage::Error {
+                    code: "unsupported_extension".into(),
+                    message: format!("host does not support RPC extension '{schema}'"),
+                }]
+            } else {
+                vec![KrpRpcMessage::ActionOk {
+                    action: "krp_extension".into(),
+                    detail: format!("ignored optional extension '{schema}'"),
+                }]
             }
         }
     };
@@ -10851,6 +11192,47 @@ impl VideoQosController {
             || self.manual_bitrate_bps != prev_bps
         {
             self.force_keyframe = true;
+        }
+    }
+
+    pub(crate) fn apply_display_resolution_qos(
+        &mut self,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        applied: &kuku_proto::AppliedDisplayResolution,
+    ) {
+        let short_edge = applied.pixel.0.min(applied.pixel.1).clamp(720, 4320);
+        let current_preset = self.preset;
+        let current_max_h = self.manual_max_height_px;
+        let keep_kbps = self.manual_bitrate_bps.map(|bps| (bps / 1000).max(1));
+
+        if hi_dpi == Some(false) && !applied.hi_dpi {
+            let (next_preset, next_max_h) = match current_preset {
+                StreamQualityPreset::Ultra | StreamQualityPreset::Auto => {
+                    (StreamQualityPreset::Auto, None)
+                }
+                StreamQualityPreset::Original => (StreamQualityPreset::Original, None),
+                other => (other, current_max_h),
+            };
+            self.apply_quality_preset(next_preset, next_max_h, keep_kbps);
+        } else if (applied.hi_dpi || (width > 0 && height > 0))
+            && applied.pixel.0.min(applied.pixel.1) >= 480
+        {
+            let next_preset = if current_preset == StreamQualityPreset::Original {
+                StreamQualityPreset::Original
+            } else {
+                StreamQualityPreset::Ultra
+            };
+            self.apply_quality_preset(next_preset, Some(short_edge), keep_kbps);
+        } else {
+            // Restore native `1x` (`(width == 0 || height == 0) && !applied.hi_dpi`) or `< 480p`
+            let next_preset = if current_preset == StreamQualityPreset::Original {
+                StreamQualityPreset::Original
+            } else {
+                StreamQualityPreset::Auto
+            };
+            self.apply_quality_preset(next_preset, None, keep_kbps);
         }
     }
 
@@ -14911,6 +15293,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smart_clipboard_metadata_roundtrip_and_pre_subscribe_auto_clipboard_no_stale_push() {
+        struct MetaClipBackend {
+            staging: PathBuf,
+            state: Mutex<(Option<String>, Vec<ClipboardFileItem>, u64, u64)>,
+        }
+        impl RemoteHostBackend for MetaClipBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("meta-clip-host".into(), "Meta Clip Host".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Main".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn get_clipboard_bundle_with_meta(
+                &self,
+                _: &str,
+            ) -> Option<(Option<String>, Vec<ClipboardFileItem>, u64, u64)> {
+                Some(self.state.lock().unwrap().clone())
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-metaclip-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let initial_ts = now_ms_u64().saturating_sub(15_000);
+        let backend = Arc::new(MetaClipBackend {
+            staging: staging.clone(),
+            state: Mutex::new((Some("preexisting-15s-old".into()), Vec::new(), 7, initial_ts)),
+        });
+        let (shut_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let cli = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Meta-Client",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 1. Verify GetClipboardBundle carries accurate `updated_at_ms` & clock-skew-immune `age_ms`
+        let snap = cli.get_clipboard_bundle("display-0").await.unwrap();
+        assert_eq!(snap.text, "preexisting-15s-old");
+        assert_eq!(snap.seq, 7);
+        assert_eq!(snap.updated_at_ms, initial_ts);
+        let age = snap.age_ms.expect("age_ms must be populated when updated_at_ms > 0");
+        assert!((14_000..25_000).contains(&age), "unexpected age_ms={age}");
+
+        // 2. Calling set_auto_clipboard(true) BEFORE subscribe_stream must seed baseline on subscribe
+        //    and NEVER push stale pre-existing host clipboard unsolicitedly!
+        cli.set_auto_clipboard(true).await.unwrap();
+        cli.subscribe_stream("display-0", 30).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert!(
+            cli.pushed_clipboard_bundle_since(0).is_none(),
+            "pre-existing host clipboard must not be unsolicitedly pushed when set_auto_clipboard precedes subscribe_stream"
+        );
+
+        cli.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[tokio::test]
     async fn host_cursor_hidden_roundtrip_disconnect_restore_and_clone_state() {
         struct CursorMockBackend {
             staging: PathBuf,
@@ -15377,5 +15891,61 @@ mod tests {
         cli.disconnect();
         let _ = shut_tx.send(true);
         let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn display_resolution_qos_preserves_5k_short_edge_custom_bitrate_original_and_unlocks_ultra_on_hidpi_off()
+    {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.apply_quality_preset(StreamQualityPreset::Auto, None, Some(24_000));
+        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
+
+        // 1. 5K 2x Retina (`5120x2880` backing pixels): `short_edge = 2880` (not clamped to 2160)
+        //    and custom `24_000` kbps bitrate is preserved while promoting `Auto -> Ultra`.
+        let applied_5k_hi = kuku_proto::AppliedDisplayResolution {
+            logical: (2560, 1440),
+            pixel: (5120, 2880),
+            hi_dpi: true,
+        };
+        qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
+        assert_eq!(qos.preset, StreamQualityPreset::Ultra);
+        assert_eq!(qos.manual_max_height_px, Some(2880));
+        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
+        assert_eq!(qos.target_max_height(0, false, false, true), 2880);
+
+        // 2. Toggling `hi_dpi: Some(false)` explicitly (`2560x1440` 1x) must NOT lock `Ultra`;
+        //    it restores `Auto` with `None` max-height while preserving custom bitrate.
+        let applied_2k_lo = kuku_proto::AppliedDisplayResolution {
+            logical: (2560, 1440),
+            pixel: (2560, 1440),
+            hi_dpi: false,
+        };
+        qos.apply_display_resolution_qos(2560, 1440, Some(false), &applied_2k_lo);
+        assert_eq!(qos.preset, StreamQualityPreset::Auto);
+        assert_eq!(qos.manual_max_height_px, None);
+        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
+
+        // 3. Explicit user preset (`Balanced` / `Original`) + custom bitrate are preserved across
+        //    both `5120x2880` / `3840x2400` HiDPI switches, `hi_dpi: Some(false)`, and native restore.
+        qos.apply_quality_preset(StreamQualityPreset::Balanced, Some(1080), Some(12_000));
+        qos.apply_display_resolution_qos(1920, 1080, Some(false), &kuku_proto::AppliedDisplayResolution {
+            logical: (1920, 1080),
+            pixel: (1920, 1080),
+            hi_dpi: false,
+        });
+        assert_eq!(qos.preset, StreamQualityPreset::Balanced);
+        assert_eq!(qos.manual_max_height_px, Some(1080));
+        assert_eq!(qos.manual_bitrate_bps, Some(12_000_000));
+
+        qos.apply_quality_preset(StreamQualityPreset::Original, None, Some(45_000));
+        qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
+        assert_eq!(qos.preset, StreamQualityPreset::Original);
+        assert_eq!(qos.manual_max_height_px, Some(2880));
+        assert_eq!(qos.manual_bitrate_bps, Some(45_000_000));
+
+        qos.apply_display_resolution_qos(0, 0, None, &applied_2k_lo);
+        assert_eq!(qos.preset, StreamQualityPreset::Original);
+        assert_eq!(qos.manual_max_height_px, None);
+        assert_eq!(qos.manual_bitrate_bps, Some(45_000_000));
     }
 }

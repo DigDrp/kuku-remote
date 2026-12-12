@@ -6038,6 +6038,12 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
                 text.as_bytes(),
                 Duration::from_millis(800),
             ) {
+                let fp = if text.is_empty() {
+                    "empty".to_owned()
+                } else {
+                    format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()))
+                };
+                let _ = bump_or_read_linux_clip_seq(&fp, true);
                 return Ok(());
             }
         }
@@ -6103,18 +6109,44 @@ pub(crate) fn encode_file_uri(local_path: &str) -> String {
     out
 }
 
-#[cfg(target_os = "linux")]
-static LINUX_CLIPBOARD_SEQ_STATE: OnceLock<Mutex<(u64, String)>> = OnceLock::new();
+pub fn poll_clipboard_seq_probe() -> u64 {
+    0
+}
 
 #[cfg(target_os = "linux")]
-fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> u64 {
-    let store = LINUX_CLIPBOARD_SEQ_STATE.get_or_init(|| Mutex::new((0, String::new())));
+#[derive(Default)]
+struct LinuxClipboardSeqState {
+    initialized: bool,
+    seq: u64,
+    fingerprint: String,
+    updated_at_ms: u64,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_CLIPBOARD_SEQ_STATE: OnceLock<Mutex<LinuxClipboardSeqState>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64) {
+    let store =
+        LINUX_CLIPBOARD_SEQ_STATE.get_or_init(|| Mutex::new(LinuxClipboardSeqState::default()));
     let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
-    if force_bump || g.1 != fingerprint {
-        g.0 = g.0.saturating_add(1).max(1);
-        g.1 = fingerprint.to_owned();
+    if !g.initialized {
+        g.initialized = true;
+        g.seq = 1;
+        g.fingerprint = fingerprint.to_owned();
+        g.updated_at_ms = if force_bump {
+            super::now_clipboard_epoch_ms()
+        } else {
+            0
+        };
+        return (g.seq, g.updated_at_ms);
     }
-    g.0
+    if force_bump || g.fingerprint != fingerprint {
+        g.seq = g.seq.saturating_add(1).max(1);
+        g.fingerprint = fingerprint.to_owned();
+        g.updated_at_ms = super::now_clipboard_epoch_ms();
+    }
+    (g.seq, g.updated_at_ms)
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -6165,12 +6197,15 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                             .collect::<Vec<_>>()
                             .join("\n")
                     );
-                    let seq = bump_or_read_linux_clip_seq(&fp, false);
+                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                    let age_ms = super::clipboard_age_ms(updated_at_ms);
                     return Ok(super::LocalClipboardBundle {
                         kind: "files".into(),
                         text: String::new(),
                         files,
                         seq,
+                        updated_at_ms,
+                        age_ms,
                     });
                 }
             }
@@ -6180,30 +6215,39 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         match get_clipboard() {
             Ok(text) if !text.is_empty() => {
                 let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
-                let seq = bump_or_read_linux_clip_seq(&fp, false);
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "text".into(),
                     text,
                     files: Vec::new(),
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 })
             }
             Ok(_) => {
-                let seq = bump_or_read_linux_clip_seq("empty", false);
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "empty".into(),
                     text: String::new(),
                     files: Vec::new(),
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 })
             }
             Err(_) if has_tool => {
-                let seq = bump_or_read_linux_clip_seq("empty", false);
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "empty".into(),
                     text: String::new(),
                     files: Vec::new(),
                     seq,
+                    updated_at_ms,
+                    age_ms,
                 })
             }
             Err(e) => Err(e),
@@ -6213,9 +6257,7 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
     {
         Ok(super::LocalClipboardBundle {
             kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
+            ..Default::default()
         })
     }
 }
@@ -6276,7 +6318,7 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
-                return Ok(bump_or_read_linux_clip_seq(&fp, true));
+                return Ok(bump_or_read_linux_clip_seq(&fp, true).0);
             }
         }
         Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip (X11) to stage Linux file clipboard".into())
@@ -6319,9 +6361,7 @@ pub fn resolve_drop_target_at(
 pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
     super::LocalClipboardBundle {
         kind: "empty".into(),
-        text: String::new(),
-        files: Vec::new(),
-        seq: 0,
+        ..Default::default()
     }
 }
 

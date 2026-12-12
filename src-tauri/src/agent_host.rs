@@ -3317,6 +3317,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let mon = self
             .resolve_desktop_monitor(target_id)
             .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
+        let is_pure_hidpi_toggle =
+            width == 0 || height == 0 || (width == mon.width && height == mon.height);
         let applied =
             desktop_host::set_monitor_display_resolution(&mon, width, height, hi_dpi, permanent)?;
         // Force fresh capture pipeline re-sync at the newly applied resolution
@@ -3328,6 +3330,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
         }
         desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
+        if is_pure_hidpi_toggle
+            && applied.logical == (mon.width, mon.height)
+            && let Some(explicit_hi) = hi_dpi
+            && applied.hi_dpi != explicit_hi
+        {
+            return Err(
+                "HIDPI_UNSUPPORTED: 当前被控桌面环境不支持动态切换 HiDPI 高清缩放".into(),
+            );
+        }
         Ok(applied)
     }
 
@@ -3541,6 +3552,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         relative_mouse: false,
                         cursor_shape_sync: false,
                         trackpad_gestures: false,
+                        ext: kuku_proto::KrpExtBag::new(),
                     };
                     ((0, 0), 0)
                 } else {
@@ -3569,7 +3581,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .map(|m| {
                     let mut caps = TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate);
                     if let Some(ref mut d) = caps.desktop {
-                        d.is_virtual = m.is_virtual;
+                        d.is_virtual = desktop_host::is_managed_virtual_monitor(&m);
                         d.supports_hide_host_cursor = supports_hide_cursor;
                         d.virtual_display_ready = Some(vdd_ready);
                         d.supports_multi_display_streams = true;
@@ -4191,10 +4203,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Ok(())
     }
 
-    fn get_clipboard_bundle(
+    fn get_clipboard_bundle_with_meta(
         &self,
         target_id: &str,
-    ) -> Option<(Option<String>, Vec<kuku_proto::ClipboardFileItem>, u64)> {
+    ) -> Option<(Option<String>, Vec<kuku_proto::ClipboardFileItem>, u64, u64)> {
         if self.is_shield_paused() {
             return None;
         }
@@ -4215,21 +4227,83 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }
                 }
                 if !items.is_empty() {
-                    return Some((None, items, bundle.seq));
+                    return Some((None, items, bundle.seq, bundle.updated_at_ms));
                 }
-                return Some((Some(String::new()), Vec::new(), bundle.seq));
+                return Some((Some(String::new()), Vec::new(), bundle.seq, bundle.updated_at_ms));
             }
             if bundle.kind == "text" {
                 if let Ok(mut g) = self.clipboard.write() {
                     *g = bundle.text.clone();
                 }
-                return Some((Some(bundle.text), Vec::new(), bundle.seq));
+                return Some((Some(bundle.text), Vec::new(), bundle.seq, bundle.updated_at_ms));
             }
-            return Some((Some(String::new()), Vec::new(), bundle.seq));
+            return Some((Some(String::new()), Vec::new(), bundle.seq, bundle.updated_at_ms));
         }
-        self.get_clipboard(target_id)
-            .ok()
-            .map(|txt| (Some(txt), Vec::new(), 0))
+        #[cfg(target_os = "android")]
+        {
+            use tauri::Manager;
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "getSystemClipboard",
+                    serde_json::json!({}),
+                )
+                && let Some(txt) = res.get("text").and_then(|v| v.as_str())
+            {
+                let seq = res.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let updated_at_ms = res
+                    .get("updatedAtMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if let Ok(mut g) = self.clipboard.write() {
+                    *g = txt.to_owned();
+                }
+                return Some((Some(txt.to_owned()), Vec::new(), seq, updated_at_ms));
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            unsafe extern "C" {
+                fn kuku_ios_get_clipboard_meta(
+                    out_seq: *mut u64,
+                    out_updated_at_ms: *mut u64,
+                    out_has_strings: *mut i32,
+                    out_is_cached: *mut i32,
+                );
+            }
+            let mut seq = 0u64;
+            let mut updated_at_ms = 0u64;
+            let mut has_strings = 0i32;
+            let mut is_cached = 0i32;
+            unsafe {
+                kuku_ios_get_clipboard_meta(
+                    &mut seq,
+                    &mut updated_at_ms,
+                    &mut has_strings,
+                    &mut is_cached,
+                );
+            }
+            if has_strings == 0 {
+                Some((Some(String::new()), Vec::new(), seq, updated_at_ms))
+            } else {
+                let txt = self.get_clipboard(target_id).unwrap_or_default();
+                Some((Some(txt), Vec::new(), seq, updated_at_ms))
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.get_clipboard(target_id)
+                .ok()
+                .map(|txt| (Some(txt), Vec::new(), 0, 0))
+        }
+    }
+
+    fn get_clipboard_bundle(
+        &self,
+        target_id: &str,
+    ) -> Option<(Option<String>, Vec<kuku_proto::ClipboardFileItem>, u64)> {
+        self.get_clipboard_bundle_with_meta(target_id)
+            .map(|(txt, files, seq, _)| (txt, files, seq))
     }
 
     fn stage_clipboard_files(
@@ -4580,6 +4654,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 };
                 return Some((codec, w, h, seq, rot, is_key != 0, Arc::new(slice)));
             }
+            return None;
+        }
+        if self.os_platform != "android" {
             return None;
         }
         let _ = target_id;

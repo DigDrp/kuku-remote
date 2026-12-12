@@ -430,6 +430,7 @@ fn self_hosted_peer_to_mesh_summary(
         requires_pin: p.requires_pin,
         targets: p.targets,
         last_seen_ms: p.last_seen_ms,
+        ext: p.ext,
     }
 }
 
@@ -930,6 +931,7 @@ pub fn spawn_private_node_standby_worker(
                                 wan_addrs: cur_wan.clone(),
                                 requires_pin: backend_sig.requires_pin(),
                                 targets: backend_sig.list_targets(),
+                                ext: kuku_proto::KrpExtBag::new(),
                             },
                         };
                         if let Ok(json) = serde_json::to_string(&reg_env)
@@ -1060,6 +1062,7 @@ pub fn spawn_private_node_standby_worker(
                                                         SelfHostedSignalEnvelope::PunchHoleReady {
                                                             session_id,
                                                             host_addrs: fresh_host_addrs,
+                                                            ext: kuku_proto::KrpExtBag::new(),
                                                         };
                                                     if let Ok(rjson) =
                                                         serde_json::to_string(&ready)
@@ -1074,6 +1077,16 @@ pub fn spawn_private_node_standby_worker(
                                                     {
                                                         break 'ws_loop;
                                                     }
+                                                }
+                                                SelfHostedSignalEnvelope::KrpExtension {
+                                                    schema,
+                                                    must_understand: true,
+                                                    ..
+                                                } => {
+                                                    tracing::warn!(
+                                                        schema = %schema,
+                                                        "ignoring unsupported must_understand SelfHostedSignalEnvelope::KrpExtension"
+                                                    );
                                                 }
                                                 _ => {}
                                             }
@@ -1192,6 +1205,7 @@ pub fn spawn_private_node_standby_worker(
                         wan_addrs,
                         requires_pin: backend.requires_pin(),
                         targets: backend.list_targets(),
+                        ext: kuku_proto::KrpExtBag::new(),
                     };
                     let announce_url = match clean_key {
                         Some(ref k) => format!("{http_base}/v1/self-hosted/announce?token={}", percent_encode(k)),
@@ -1277,6 +1291,7 @@ async fn request_self_hosted_punch_hole(
             observed_ip: String::new(),
             peer: None,
             host_addrs: cached_addrs,
+            ext: kuku_proto::KrpExtBag::new(),
         });
     }
 
@@ -1290,6 +1305,7 @@ async fn request_self_hosted_punch_hole(
         controller_device_id: self_device_id.trim().to_owned(),
         session_id: Some("p2p".to_owned()),
         controller_addrs: controller_addrs.clone(),
+        ext: kuku_proto::KrpExtBag::new(),
     };
     let timeout_dur = if controller_addrs.is_empty() {
         Duration::from_millis(550)
@@ -2586,6 +2602,7 @@ impl CloudClient {
             official_only: prefer_official_relay_only(),
             require_wss: false,
             force_http_tunnel: false,
+            ext: kuku_proto::KrpExtBag::new(),
         };
         for attempt in 0..3u8 {
             let resp = self
@@ -3704,6 +3721,7 @@ impl CloudClient {
         let auth_msg = serde_json::to_string(&SignalEnvelope::AuthenticateSession {
             access_token: access_token.to_owned(),
             controller_device_id: self_device_id.to_owned(),
+            ext_proto_ver: kuku_proto::KRP_EXT_PROTO_VERSION,
         })
         .map_err(|e| e.to_string())?;
         write_ws_frame(&mut stream, 0x1, auth_msg.as_bytes(), true)
@@ -3715,6 +3733,7 @@ impl CloudClient {
             session_id: session_id.to_owned(),
             relay_ws_url: relay_ws_url.to_owned(),
             host_token: host_token.to_owned(),
+            ext: kuku_proto::KrpExtBag::new(),
         })
         .map_err(|e| e.to_string())?;
         write_ws_frame(&mut stream, 0x1, bridge.as_bytes(), true)
@@ -3781,6 +3800,7 @@ impl CloudClient {
         let auth_msg = serde_json::to_string(&SignalEnvelope::AuthenticateSession {
             access_token: access_token.to_owned(),
             controller_device_id: self_device_id.to_owned(),
+            ext_proto_ver: kuku_proto::KRP_EXT_PROTO_VERSION,
         })
         .map_err(|e| e.to_string())?;
         write_ws_frame(&mut stream, 0x1, auth_msg.as_bytes(), true)
@@ -3791,6 +3811,7 @@ impl CloudClient {
             target_device_id: clean_target.to_owned(),
             session_id,
             controller_addrs,
+            ext: kuku_proto::KrpExtBag::new(),
         })
         .map_err(|e| e.to_string())?;
         write_ws_frame(&mut stream, 0x1, punch.as_bytes(), true)
@@ -5504,6 +5525,93 @@ async fn finish_probe_stage_for_mode(
     Ok((client, kind))
 }
 
+fn is_routable_wan_or_overlay_punch_cand<S: AsRef<str>>(cand: S) -> bool {
+    let raw = cand.as_ref().trim();
+    let stripped = raw.strip_prefix("udp://").unwrap_or(raw);
+    stripped
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .is_some_and(|sa| match sa.ip() {
+            std::net::IpAddr::V4(v4) => {
+                crate::ws::is_public_unicast_ipv4(v4)
+                    || crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+            }
+            std::net::IpAddr::V6(v6) => {
+                crate::discovery::is_global_unicast_ipv6(v6)
+                    || (v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c)
+            }
+        })
+}
+
+fn should_allow_punch_extra_candidate(
+    cand: &str,
+    locality: PeerLanLocality,
+    suppress_unrouted_rfc1918: bool,
+    has_wan_cands: bool,
+    my_lan_prefixes: &HashSet<[u8; 3]>,
+    my_v6_prefixes: &HashSet<[u16; 4]>,
+) -> bool {
+    let stripped = cand.trim().strip_prefix("udp://").unwrap_or(cand.trim());
+    let Ok(sa) = stripped.parse::<std::net::SocketAddr>() else {
+        return true;
+    };
+    match sa.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return true;
+            }
+            if crate::ws::is_fake_tun_ipv4(std::net::IpAddr::V4(v4)) {
+                return false;
+            }
+            if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+            {
+                let same_sub = crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
+                    || my_lan_prefixes.contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]]);
+                let has_virtual_route =
+                    crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some();
+                if same_sub || has_virtual_route {
+                    return true;
+                }
+                if v4.octets()[0] == 172
+                    && v4.octets()[1] == 19
+                    && crate::discovery::is_any_tun_adapter_active()
+                {
+                    return false;
+                }
+                if suppress_unrouted_rfc1918 {
+                    return false;
+                }
+                if locality == PeerLanLocality::RemoteWan {
+                    return !has_wan_cands;
+                }
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if !crate::discovery::is_usable_direct_ipv6(v6) {
+                return false;
+            }
+            let segs = v6.segments();
+            let is_tailscale_v6 = segs[0] == 0xfd7a && segs[1] == 0x115c;
+            if crate::discovery::is_overlay_ula_ipv6(v6) && !is_tailscale_v6 {
+                let same_ula_64 =
+                    my_v6_prefixes.contains(&[segs[0], segs[1], segs[2], segs[3]]);
+                if !same_ula_64
+                    && (suppress_unrouted_rfc1918
+                        || (locality == PeerLanLocality::RemoteWan && has_wan_cands))
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn smart_connect_mesh_node_internal_unboxed(
     cloud: Option<&CloudClient>,
@@ -5815,6 +5923,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
         .then(|| Arc::new(crate::client::ExplicitPinHelloGate::new()));
     let has_local_lan_nic = !my_lan_prefixes.is_empty();
     let my_lan_prefixes_for_p2p = my_lan_prefixes.clone();
+    let my_lan_prefixes_for_extra = my_lan_prefixes.clone();
+    let my_v6_prefixes_for_extra = my_global_v6_prefixes.clone();
 
     let direct_p2p_fut = async move {
         let mut tried: HashSet<String> = HashSet::new();
@@ -6457,9 +6567,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 extra = &mut punch_fut, if punch_pending => {
                     punch_pending = false;
+                    let has_wan_cands = !wan_direct.is_empty()
+                        || extra.iter().any(is_routable_wan_or_overlay_punch_cand);
                     let mut spawned_extra: HashSet<String> = HashSet::new();
                     for a in extra {
                         if a.is_empty() || a.ends_with(":0") || !spawned_extra.insert(a.clone()) {
+                            continue;
+                        }
+                        if !should_allow_punch_extra_candidate(
+                            &a,
+                            locality,
+                            suppress_unrouted_rfc1918,
+                            has_wan_cands,
+                            &my_lan_prefixes_for_extra,
+                            &my_v6_prefixes_for_extra,
+                        ) {
                             continue;
                         }
                         // Always dial freshly punched `udp://` candidates so stashed `ctrl_punch_udp` /
@@ -6553,6 +6675,16 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
         }
         if let Some(winner) = head_winner {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.connect",
+                &format!(
+                    "smart_connect head_winner={:?} target={} rtt={}ms",
+                    winner.1,
+                    node.device_id,
+                    winner.0.handshake_rtt_ms()
+                ),
+            );
             winner
         } else if p2p_exhausted {
             drop(direct_p2p_fut);
@@ -6844,6 +6976,7 @@ impl CloudMeshHandle {
                 wan_addrs: Vec::new(),
                 requires_pin: requires_pin.unwrap_or(false),
                 targets: targets.unwrap_or_default(),
+                ext: kuku_proto::KrpExtBag::new(),
             }
         };
         self.reregister_tx.send_modify(|v| *v = v.wrapping_add(1));
@@ -7044,6 +7177,7 @@ fn spawn_cloud_mesh_agent_inner(
                         wan_addrs: initial_wan_addrs.clone(),
                         requires_pin: false,
                         targets: Vec::new(),
+                        ext: kuku_proto::KrpExtBag::new(),
                     });
                 if let Some(ref b) = host_backend {
                     reg_now.targets = b.list_targets();
@@ -7105,6 +7239,7 @@ fn spawn_cloud_mesh_agent_inner(
                 let reg_msg = SignalEnvelope::RegisterDevice {
                     access_token: access_token.clone(),
                     registration: reg_now.clone(),
+                    ext_proto_ver: kuku_proto::KRP_EXT_PROTO_VERSION,
                 };
                 if let Ok(json) = serde_json::to_string(&reg_msg)
                     && write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
@@ -7469,6 +7604,7 @@ fn spawn_cloud_mesh_agent_inner(
                                             session_id,
                                             controller_device_id,
                                             peer_addrs,
+                                            ..
                                         } => {
                                             let now_inst = Instant::now();
                                             while punch_offer_window
@@ -7581,6 +7717,7 @@ fn spawn_cloud_mesh_agent_inner(
                                                         target_device_id: controller_device_id,
                                                         session_id,
                                                         host_addrs: fresh_host_addrs,
+                                                        ext: kuku_proto::KrpExtBag::new(),
                                                     };
                                                     if let Ok(json) = serde_json::to_string(&ans) {
                                                         let _ = write_ws_frame(&mut writer, 0x1, json.as_bytes(), true).await;
@@ -7600,6 +7737,16 @@ fn spawn_cloud_mesh_agent_inner(
                                                 let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
                                                 return;
                                             }
+                                        }
+                                        SignalEnvelope::KrpExtension {
+                                            schema,
+                                            must_understand: true,
+                                            ..
+                                        } => {
+                                            tracing::warn!(
+                                                schema = %schema,
+                                                "ignoring unsupported must_understand SignalEnvelope::KrpExtension"
+                                            );
                                         }
                                         _ => {}
                                     }
@@ -7662,6 +7809,7 @@ fn spawn_cloud_mesh_agent_inner(
                             let reg_msg = SignalEnvelope::RegisterDevice {
                                 access_token: access_token.clone(),
                                 registration: reg_now.clone(),
+                                ext_proto_ver: kuku_proto::KRP_EXT_PROTO_VERSION,
                             };
                             if let Ok(json) = serde_json::to_string(&reg_msg)
                                 && write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
@@ -7685,6 +7833,7 @@ fn spawn_cloud_mesh_agent_inner(
                                             target_device_id,
                                             session_id: session_id.clone(),
                                             controller_addrs,
+                                            ext: kuku_proto::KrpExtBag::new(),
                                         }) {
                                             punch_waiters.insert(session_id.clone(), reply_tx);
                                             if write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
@@ -7712,6 +7861,7 @@ fn spawn_cloud_mesh_agent_inner(
                                                 session_id,
                                                 relay_ws_url,
                                                 host_token,
+                                                ext: kuku_proto::KrpExtBag::new(),
                                             },
                                         ) {
                                             let res = write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
@@ -8118,6 +8268,7 @@ mod tests {
             requires_pin: true,
             targets: vec![],
             last_seen_ms: 0,
+            ext: kuku_proto::KrpExtBag::new(),
         };
         let bogus_sh = SelfHostedRelayNode {
             id: "unused".into(),
@@ -8297,6 +8448,7 @@ mod tests {
             requires_pin: false,
             targets: Vec::new(),
             last_seen_ms: 0,
+            ext: kuku_proto::KrpExtBag::new(),
         };
 
         let smart_fut = smart_connect_mesh_node(
@@ -8957,6 +9109,7 @@ mod tests {
                                     requires_pin: registration.requires_pin,
                                     targets: vec![],
                                     last_seen_ms: 1,
+                                    ext: kuku_proto::KrpExtBag::new(),
                                 };
                                 if registration.display_name == "Host-After-Live" {
                                     assert_eq!(
@@ -9019,6 +9172,7 @@ mod tests {
             wan_addrs: vec!["198.51.100.7:17580".into()],
             requires_pin: false,
             targets: vec![],
+            ext: kuku_proto::KrpExtBag::new(),
         };
         let handle = spawn_cloud_mesh_agent(
             format!("http://127.0.0.1:{port}"),
@@ -9128,6 +9282,7 @@ mod tests {
                                         online: true,
                                         last_seen_ms: now_epoch_ms(),
                                         targets: registration.targets,
+                                        ext: registration.ext,
                                     }],
                                 };
                                 let json = serde_json::to_string(&snap).unwrap();
@@ -9170,6 +9325,7 @@ mod tests {
             wan_addrs: vec![],
             requires_pin: false,
             targets: vec![],
+            ext: kuku_proto::KrpExtBag::new(),
         };
         let t0 = Instant::now();
         let handle = spawn_cloud_mesh_agent_with_options(
@@ -9443,6 +9599,7 @@ mod tests {
                             observed_ip: "127.0.0.1".into(),
                             peer: peer_opt,
                             host_addrs,
+                            ext: kuku_proto::KrpExtBag::new(),
                         };
                         let json = serde_json::to_string(&resp_obj).unwrap();
                         let http = format!(
@@ -9511,6 +9668,7 @@ mod tests {
                                                     requires_pin: registration.requires_pin,
                                                     targets: registration.targets,
                                                     last_seen_ms: now_epoch_ms(),
+                                                    ext: registration.ext,
                                                 });
                                             let ack = SelfHostedSignalEnvelope::Registered {
                                                 peer_code: code,
@@ -9529,6 +9687,7 @@ mod tests {
                                         SelfHostedSignalEnvelope::PunchHoleReady {
                                             session_id,
                                             host_addrs,
+                                            ..
                                         } => {
                                             if let Some(w) = waiters.remove(&session_id) {
                                                 let _ = w.send(host_addrs);
@@ -9545,6 +9704,7 @@ mod tests {
                                         session_id: sid,
                                         controller_device_id: "ctrl-zero-login".into(),
                                         peer_addrs: caddrs,
+                                        ext: kuku_proto::KrpExtBag::new(),
                                     };
                                     let j = serde_json::to_string(&offer).unwrap();
                                     if crate::ws::write_ws_frame(&mut writer, 0x1, j.as_bytes(), false).await.is_err() {
@@ -9689,5 +9849,83 @@ mod tests {
         let _ = host_shut_tx.send(true);
         stun_task.abort();
         relay_http_srv.abort();
+    }
+
+    #[test]
+    fn punch_hole_extra_filter_suppresses_remote_wan_rfc1918_and_unmatched_ula() {
+        let my_lan_prefixes: HashSet<[u8; 3]> = HashSet::new();
+        let mut my_v6_prefixes: HashSet<[u16; 4]> = HashSet::new();
+        my_v6_prefixes.insert([0xfd99, 0x1111, 0x2222, 0x3333]);
+
+        // Public WAN IPv4 and Global Unicast IPv6 remain eligible for RemoteWan hole-punch
+        assert!(should_allow_punch_extra_candidate(
+            "udp://221.216.88.19:54321",
+            PeerLanLocality::RemoteWan,
+            false,
+            true,
+            &my_lan_prefixes,
+            &my_v6_prefixes,
+        ));
+        assert!(should_allow_punch_extra_candidate(
+            "udp://[2409:8a34:1f93:b90::8]:17582",
+            PeerLanLocality::RemoteWan,
+            false,
+            true,
+            &my_lan_prefixes,
+            &my_v6_prefixes,
+        ));
+
+        // Unmatched RFC1918 IPv4 and unmatched ULA IPv6 from PunchHoleReady are suppressed on RemoteWan
+        if crate::discovery::find_local_physical_lan_bind_v4(
+            std::net::Ipv4Addr::new(172, 19, 0, 1),
+        )
+        .is_none()
+            && crate::discovery::find_local_virtual_nic_bind_v4(
+                std::net::Ipv4Addr::new(172, 19, 0, 1),
+            )
+            .is_none()
+        {
+            assert!(!should_allow_punch_extra_candidate(
+                "172.19.0.1:17582",
+                PeerLanLocality::RemoteWan,
+                false,
+                true,
+                &my_lan_prefixes,
+                &my_v6_prefixes,
+            ));
+            assert!(!should_allow_punch_extra_candidate(
+                "udp://172.19.0.1:17582",
+                PeerLanLocality::RemoteWan,
+                false,
+                true,
+                &my_lan_prefixes,
+                &my_v6_prefixes,
+            ));
+        }
+        assert!(!should_allow_punch_extra_candidate(
+            "[fd12:3456:789a:bcde::1]:17582",
+            PeerLanLocality::RemoteWan,
+            false,
+            true,
+            &my_lan_prefixes,
+            &my_v6_prefixes,
+        ));
+        // Matching local /64 ULA and loopback remain allowed
+        assert!(should_allow_punch_extra_candidate(
+            "[fd99:1111:2222:3333::9]:17582",
+            PeerLanLocality::RemoteWan,
+            false,
+            true,
+            &my_lan_prefixes,
+            &my_v6_prefixes,
+        ));
+        assert!(should_allow_punch_extra_candidate(
+            "udp://127.0.0.1:17582",
+            PeerLanLocality::RemoteWan,
+            false,
+            true,
+            &my_lan_prefixes,
+            &my_v6_prefixes,
+        ));
     }
 }

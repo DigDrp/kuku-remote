@@ -1146,6 +1146,7 @@ impl RemoteAppState {
                         }
                     },
                     targets: Vec::new(),
+                    ext: kuku_proto::KrpExtBag::new(),
                 };
                 #[cfg(feature = "role-agent")]
                 let lan_only_boot = agent_backend.is_lan_only_mode();
@@ -1520,10 +1521,6 @@ pub(crate) fn is_standalone_remote_window_label(label: &str) -> bool {
 static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(not(mobile))]
-static SETTINGS_WIN_LABEL: std::sync::LazyLock<Mutex<(Option<String>, bool)>> =
-    std::sync::LazyLock::new(|| Mutex::new((None, false)));
-
-#[cfg(not(mobile))]
 type RecentDropRecord = (Vec<String>, std::time::Instant);
 
 #[cfg(not(mobile))]
@@ -1842,56 +1839,18 @@ pub(crate) fn spawn_standalone_remote_window(
     }
 }
 
-pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), String> {
+/// Focuses the desktop main window and switches inline to `SettingsCenterView` (`activeSection === "settings"`).
+/// Preserved for backward-compatible IPC (`commands::open_settings_window`) without spawning a separate popup window.
+pub(crate) fn spawn_settings_window(app: &AppHandle, _title: &str) -> Result<(), String> {
     #[cfg(mobile)]
     {
-        let _ = (app, title);
+        let _ = app;
         Ok(())
     }
     #[cfg(not(mobile))]
     {
-        let label = {
-            let mut guard = SETTINGS_WIN_LABEL
-                .lock()
-                .map_err(|_| "settings window lock poisoned".to_owned())?;
-            if guard.1 {
-                return Ok(());
-            }
-            if let Some(existing_lbl) = guard.0.clone()
-                && let Some(win) = app.get_webview_window(&existing_lbl) {
-                    drop(guard);
-                    let _ = win.set_title(title);
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                    return Ok(());
-                }
-            let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let next_lbl = format!("settings-{seq}");
-            *guard = (Some(next_lbl.clone()), true);
-            next_lbl
-        };
-
-        let res = WebviewWindowBuilder::new(
-            app,
-            label.clone(),
-            WebviewUrl::App("index.html?view=settings".into()),
-        )
-        .title(title)
-        .inner_size(840.0, 620.0)
-        .min_inner_size(640.0, 480.0)
-        .resizable(true)
-        .build()
-        .map(|_| ())
-        .map_err(|e| e.to_string());
-        if let Ok(mut guard) = SETTINGS_WIN_LABEL.lock() {
-            if res.is_ok() {
-                *guard = (Some(label), false);
-            } else {
-                *guard = (None, false);
-            }
-        }
-        res
+        crate::desktop_tray::show_main_window(app, Some("settings"));
+        Ok(())
     }
 }
 
@@ -3015,6 +2974,25 @@ pub fn run() {
                         ));
                     }
                 }
+            }
+            #[cfg(target_os = "ios")]
+            {
+                unsafe extern "C" {
+                    fn kuku_ios_init_clipboard_observer();
+                }
+                unsafe {
+                    kuku_ios_init_clipboard_observer();
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                desktop_host::tick_clipboard_timestamp_watcher();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        desktop_host::tick_clipboard_timestamp_watcher();
+                    }
+                });
             }
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {

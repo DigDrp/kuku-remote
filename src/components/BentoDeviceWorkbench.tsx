@@ -234,8 +234,16 @@ export interface BentoDeviceHomeViewProps {
   apkInstalling: boolean;
   onSelectDevice: (itemKey: string) => void;
   onJumpToDeviceManager: () => void;
-  onPrimaryEnter: (item: WorkbenchDeviceItem, viewOnly?: boolean) => void;
-  onEnterDisplayTarget: (item: WorkbenchDeviceItem, target: RemoteTargetSummary) => void;
+  onPrimaryEnter: (
+    item: WorkbenchDeviceItem,
+    viewOnly?: boolean,
+    preferredTarget?: RemoteTargetSummary
+  ) => void;
+  onEnterDisplayTarget: (
+    item: WorkbenchDeviceItem,
+    target: RemoteTargetSummary,
+    viewOnly?: boolean
+  ) => void;
   onToggleWallPin: () => void;
   onOpenTransfer: (item: WorkbenchDeviceItem) => void;
   onOpenTerminal: (item: WorkbenchDeviceItem) => void;
@@ -254,7 +262,10 @@ export interface BentoDeviceHomeViewProps {
   onOpenChangelogModal: () => void;
   onOpenFaqFeedbackModal: () => void;
   onShowToast: (msg: string) => void;
-  onStartControlWithRecording?: (item: WorkbenchDeviceItem) => void;
+  onStartControlWithRecording?: (
+    item: WorkbenchDeviceItem,
+    preferredTarget?: RemoteTargetSummary
+  ) => void;
 }
 
 export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
@@ -432,7 +443,15 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     ];
   }, [selectedItem]);
 
-  const activeDisplay = displays[Math.min(selectedMonitorIdx, displays.length - 1)] ?? displays[0];
+  useEffect(() => {
+    if (selectedMonitorIdx >= displays.length) {
+      setSelectedMonitorIdx(Math.max(0, displays.length - 1));
+    }
+  }, [displays.length, selectedMonitorIdx]);
+
+  const effectiveMonitorIdx =
+    selectedMonitorIdx >= 0 && selectedMonitorIdx < displays.length ? selectedMonitorIdx : 0;
+  const activeDisplay = displays[effectiveMonitorIdx] ?? displays[0];
   const resTuple = activeDisplay?.resolution ?? [1920, 1080];
   const fpsVal = activeDisplay?.refresh_rate ?? 60;
   const isHeadless =
@@ -447,6 +466,17 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedItem.platformKind === "macos" ||
     selectedItem.platformKind === "linux" ||
     selectedItem.platformKind === "harmony";
+
+  const preferredMonitorTarget =
+    !isHeadless && !isAndroidOrVm && effectiveMonitorIdx > 0 ? activeDisplay : undefined;
+
+  const handleHeroEnter = (viewOnly = false) => {
+    if (preferredMonitorTarget) {
+      onEnterDisplayTarget(selectedItem, preferredMonitorTarget, viewOnly);
+      return;
+    }
+    onPrimaryEnter(selectedItem, viewOnly);
+  };
 
   const osBaseLabel =
     telemetry?.os_name ||
@@ -892,7 +922,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
               connecting
             }
-            onClick={() => onPrimaryEnter(selectedItem, false)}
+            onClick={() => handleHeroEnter(false)}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="2" y="3" width="20" height="14" rx="2" />
@@ -919,7 +949,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
                 connecting
               }
-              onClick={() => onPrimaryEnter(selectedItem, false)}
+              onClick={() => handleHeroEnter(false)}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
                 <rect x="7" y="2" width="10" height="20" rx="5" />
@@ -950,7 +980,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
                 connecting
               }
-              onClick={() => onPrimaryEnter(selectedItem, true)}
+              onClick={() => handleHeroEnter(true)}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
@@ -1240,7 +1270,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 if (supportsTerminal) {
                   onOpenTerminal(selectedItem);
                 } else {
-                  onPrimaryEnter(selectedItem, false);
+                  handleHeroEnter(false);
                 }
               }}
             >
@@ -1261,9 +1291,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               disabled={!selectedItem.online || isHeadless || connecting}
               onClick={() => {
                 if (onStartControlWithRecording) {
-                  onStartControlWithRecording(selectedItem);
+                  onStartControlWithRecording(selectedItem, preferredMonitorTarget);
                 } else {
-                  onPrimaryEnter(selectedItem, false);
+                  handleHeroEnter(false);
                 }
               }}
             >
@@ -1468,7 +1498,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   <button
                     key={d.id}
                     type="button"
-                    className={`kr-btn${idx === selectedMonitorIdx ? " active" : ""}`}
+                    className={`kr-btn${idx === effectiveMonitorIdx ? " active" : ""}`}
                     style={{ height: 25, padding: "0 8px", fontSize: 11.5 }}
                     onClick={() => setSelectedMonitorIdx(idx)}
                   >
@@ -1510,7 +1540,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             <div className="kr-bento-display-body">
               <div
                 className="kr-bento-display-preview"
-                onClick={() => onEnterDisplayTarget(selectedItem, activeDisplay)}
+                onClick={() => onEnterDisplayTarget(selectedItem, activeDisplay, false)}
                 title={t("proHome.enterDesktopBtn")}
               >
                 {thumbUrl ? (
@@ -1551,7 +1581,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 )}
               </div>
 
-              <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ flex: "1 1 140px", minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                 <div
                   style={{
                     fontSize: 14,
@@ -1566,7 +1596,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                     ? t("bento.headlessPty")
                     : loadingApps && isAndroidOrVm
                     ? t("drawer.loadingApps")
-                    : t("bento.displayPrimaryLabel", { index: selectedMonitorIdx + 1 })}
+                    : t("bento.displayPrimaryLabel", { index: effectiveMonitorIdx + 1 })}
                 </div>
                 <div style={{ fontSize: 12.5, color: "var(--text-secondary)", fontVariantNumeric: "tabular-nums" }}>
                   {isHeadless
@@ -1583,7 +1613,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
                       connecting
                     }
-                    onClick={() => onEnterDisplayTarget(selectedItem, activeDisplay)}
+                    onClick={() => onEnterDisplayTarget(selectedItem, activeDisplay, false)}
                   >
                     {isHeadless
                       ? t("terminal.enterTerminalBtn")
@@ -2070,7 +2100,13 @@ export function WorkbenchDeviceManagerView({
             <div
               key={item.key}
               className="kr-bento-card"
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                gap: 12,
+                height: "100%",
+              }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
                 <WorkbenchPlatformTile kind={item.platformKind} size={38} />
@@ -2205,6 +2241,25 @@ export function WorkbenchToolboxView({
       title: t("terminal.toolRemoteTerminal"),
       desc: t("bento.toolboxTerminalDesc"),
       disabled: !selectedItem || !selectedItem.online,
+      badge: !selectedItem || !selectedItem.online ? t("proHome.statusOffline") : "Zero-SSH",
+      badgeTone: !selectedItem || !selectedItem.online ? ("offline" as const) : ("online" as const),
+      targetLabel: selectedItem && selectedItem.online ? selectedItem.displayTitle : null,
+      icon: (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="3" y="4" width="18" height="16" rx="2.2" />
+          <polyline points="7 10 10 12.5 7 15" />
+          <line x1="12.5" y1="15" x2="17" y2="15" />
+        </svg>
+      ),
       onClick: onOpenTerminal,
     },
     {
@@ -2212,6 +2267,10 @@ export function WorkbenchToolboxView({
       title: t("secondDisplay.title"),
       desc: t("bento.toolboxSecondDisplayDesc"),
       disabled: !hasSecondDisplay,
+      badge: hasSecondDisplay ? t("proHome.statusOnline") : t("proHome.statusOffline"),
+      badgeTone: hasSecondDisplay ? ("online" as const) : ("offline" as const),
+      targetLabel: null,
+      icon: <WirelessSecondDisplayIcon size={18} />,
       onClick: onOpenSecondDisplay,
     },
     {
@@ -2219,6 +2278,23 @@ export function WorkbenchToolboxView({
       title: t("proHome.toolFileTransfer"),
       desc: t("bento.toolboxTransferDesc"),
       disabled: false,
+      badge: "E2EE",
+      badgeTone: "accent" as const,
+      targetLabel: selectedItem && selectedItem.online ? selectedItem.displayTitle : null,
+      icon: (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+        </svg>
+      ),
       onClick: onOpenTransfer,
     },
     {
@@ -2226,6 +2302,26 @@ export function WorkbenchToolboxView({
       title: t("proHome.toolbarWall"),
       desc: t("bento.toolboxWallDesc"),
       disabled: false,
+      badge: "2x2 - 4x4",
+      badgeTone: "accent" as const,
+      targetLabel: null,
+      icon: (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
+          <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
+          <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
+          <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
+        </svg>
+      ),
       onClick: onOpenWall,
     },
     {
@@ -2236,6 +2332,40 @@ export function WorkbenchToolboxView({
         !selectedItem ||
         selectedItem.kind !== "connected" ||
         (selectedItem.platformKind !== "android" && selectedItem.platformKind !== "vm"),
+      badge:
+        selectedItem &&
+        selectedItem.kind === "connected" &&
+        (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm")
+          ? t("proHome.statusOnline")
+          : "Android",
+      badgeTone:
+        selectedItem &&
+        selectedItem.kind === "connected" &&
+        (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm")
+          ? ("online" as const)
+          : ("offline" as const),
+      targetLabel:
+        selectedItem &&
+        selectedItem.kind === "connected" &&
+        (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm")
+          ? selectedItem.displayTitle
+          : null,
+      icon: (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+      ),
       onClick: onInstallApk,
     },
     {
@@ -2243,6 +2373,24 @@ export function WorkbenchToolboxView({
       title: t("bento.toolboxMcpSecurityTitle"),
       desc: t("bento.toolboxMcpSecurityDesc"),
       disabled: false,
+      badge: "MCP",
+      badgeTone: "accent" as const,
+      targetLabel: null,
+      icon: (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          <polyline points="9 12 11 14 15 10" />
+        </svg>
+      ),
       onClick: onOpenSettings,
     },
   ];
@@ -2254,32 +2402,126 @@ export function WorkbenchToolboxView({
           <div
             key={c.id}
             className="kr-bento-card"
-            style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 14 }}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+              gap: 14,
+              height: "100%",
+            }}
           >
-            <div>
-              <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                {c.title}
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <span
+                    style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 9,
+                      background: c.disabled ? "var(--bg-subbox)" : "var(--accent-soft)",
+                      color: c.disabled ? "var(--text-muted)" : "var(--accent-text)",
+                      border: `1px solid ${
+                        c.disabled ? "var(--border-subtle)" : "var(--accent-border)"
+                      }`,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {c.icon}
+                  </span>
+                  <div
+                    style={{
+                      fontSize: 14.5,
+                      fontWeight: 700,
+                      color: "var(--text-strong)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={c.title}
+                  >
+                    {c.title}
+                  </div>
+                </div>
+                <span
+                  className={
+                    c.badgeTone === "online"
+                      ? "kr-pro-hero-pill online"
+                      : c.badgeTone === "offline"
+                      ? "kr-pro-hero-pill offline"
+                      : undefined
+                  }
+                  style={
+                    c.badgeTone === "accent"
+                      ? {
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-text)",
+                          border: "1px solid var(--accent-border)",
+                          flexShrink: 0,
+                          whiteSpace: "nowrap",
+                        }
+                      : { flexShrink: 0, whiteSpace: "nowrap" }
+                  }
+                >
+                  {c.badge}
+                </span>
               </div>
               <div
                 style={{
                   fontSize: 12.5,
                   color: "var(--text-secondary)",
-                  marginTop: 6,
                   lineHeight: 1.55,
                 }}
               >
                 {c.desc}
               </div>
             </div>
-            <button
-              type="button"
-              className="kr-btn primary"
-              style={{ alignSelf: "flex-start", height: 32, padding: "0 14px" }}
-              disabled={c.disabled}
-              onClick={c.onClick}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
             >
-              {t("bento.openToolBtn")}
-            </button>
+              <button
+                type="button"
+                className="kr-btn primary"
+                style={{ height: 32, padding: "0 14px", flexShrink: 0 }}
+                disabled={c.disabled}
+                onClick={c.onClick}
+              >
+                {t("bento.openToolBtn")}
+              </button>
+              {c.targetLabel && (
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    color: "var(--text-muted)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    minWidth: 0,
+                  }}
+                  title={c.targetLabel}
+                >
+                  {c.targetLabel}
+                </span>
+              )}
+            </div>
           </div>
         ))}
       </div>

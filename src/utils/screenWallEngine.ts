@@ -115,6 +115,7 @@ const VALID_NODE_KINDS: readonly RemoteNodeKind[] = [
   "linux_server",
   "harmony_os_mobile",
   "harmony_os_desktop",
+  "unknown",
 ];
 
 function isValidNodeKind(val: unknown): val is RemoteNodeKind {

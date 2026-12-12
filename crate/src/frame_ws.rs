@@ -381,6 +381,7 @@ async fn handle_ws_client(
     let mut active_frames = resolve_slot_frames(&client);
     let mut frame_rx = active_frames.subscribe_seq();
     let mut audio_rx = client.subscribe_audio();
+    let mut audio_candidate = client.register_frame_ws_audio_candidate(slot);
     let mut client_disconnect_rx = client.subscribe_disconnect();
     let mut last_seq = 0u32;
     let mut observed_stream_epoch = active_frames.stream_epoch();
@@ -417,6 +418,7 @@ async fn handle_ws_client(
                     active_frames = resolve_slot_frames(&client);
                     frame_rx = active_frames.subscribe_seq();
                     audio_rx = client.subscribe_audio();
+                    audio_candidate = client.register_frame_ws_audio_candidate(slot);
                     client_disconnect_rx = client.subscribe_disconnect();
                     last_seq = 0;
                     observed_stream_epoch = active_frames.stream_epoch();
@@ -438,7 +440,9 @@ async fn handle_ws_client(
             }
         }
 
-        if slot == 0 {
+        let owns_audio_output =
+            client.is_designated_audio_consumer(audio_candidate.consumer_id());
+        if owns_audio_output {
             let (next_aseq, audio_pkts) = client.drain_audio_packets(last_audio_seq);
             last_audio_seq = next_aseq;
             let mut audio_write_err = false;
@@ -557,7 +561,7 @@ async fn handle_ws_client(
                 }
             }
             Ok(()) = client_disconnect_rx.changed(), if !*client_disconnect_rx.borrow() => {}
-            Ok(()) = audio_rx.changed(), if slot == 0 => {}
+            Ok(()) = audio_rx.changed() => {}
             Ok(()) = frame_rx.changed() => {}
             _ = tokio::time::sleep(sleep_dur) => {}
         }
@@ -1634,6 +1638,8 @@ mod tests {
             ring1: Mutex<std::collections::VecDeque<DisplayRingEntry>>,
             seq0: std::sync::atomic::AtomicU32,
             seq1: std::sync::atomic::AtomicU32,
+            audio_ring: Mutex<std::collections::VecDeque<(u32, Arc<Vec<u8>>)>>,
+            audio_enc: Mutex<kuku_proto::ImaAdpcmStereoEncoder>,
             inputs: Mutex<Vec<(String, KrpInputPacket)>>,
         }
 
@@ -1644,11 +1650,35 @@ mod tests {
                     ring1: Mutex::new(std::collections::VecDeque::new()),
                     seq0: std::sync::atomic::AtomicU32::new(0),
                     seq1: std::sync::atomic::AtomicU32::new(0),
+                    audio_ring: Mutex::new(std::collections::VecDeque::new()),
+                    audio_enc: Mutex::new(kuku_proto::ImaAdpcmStereoEncoder::new(24_000)),
                     inputs: Mutex::new(Vec::new()),
                 };
                 h.emit_idr("display-0");
                 h.emit_idr("display-1");
                 h
+            }
+
+            fn push_tone_audio(&self, freq_hz: f32) -> u32 {
+                let mut pcm = Vec::with_capacity(480 * 2);
+                for i in 0..480 {
+                    let t = i as f32 / 24_000.0;
+                    let s = ((t * freq_hz * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+                    pcm.push(s);
+                    pcm.push(s);
+                }
+                let pkt = self
+                    .audio_enc
+                    .lock()
+                    .unwrap()
+                    .encode_frame(&pcm)
+                    .expect("encode non-silent tone");
+                let seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                self.audio_ring
+                    .lock()
+                    .unwrap()
+                    .push_back((seq, Arc::new(pkt)));
+                seq
             }
 
             fn emit_idr(&self, tid: &str) {
@@ -1793,6 +1823,19 @@ mod tests {
             }
             fn request_h264_keyframe(&self, tid: &str) {
                 self.emit_idr(tid);
+            }
+            fn next_audio_frame(
+                &self,
+                _target_id: &str,
+                after_seq: u32,
+            ) -> Option<(u32, Arc<Vec<u8>>)> {
+                let q = self.audio_ring.lock().unwrap();
+                if after_seq == 0 {
+                    return q.back().cloned();
+                }
+                q.iter()
+                    .find(|(s, _)| s.wrapping_sub(after_seq) < 0x8000_0000 && *s != after_seq)
+                    .cloned()
             }
             fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String> {
                 self.inputs
@@ -1941,6 +1984,44 @@ mod tests {
             assert_eq!(recorded[1].1, click0);
         }
 
+        async fn read_first_audio_seq(stream: &mut TcpStream) -> u32 {
+            loop {
+                let (op, payload) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    read_server_ws_frame(stream),
+                )
+                .await
+                .expect("read audio ws frame timeout")
+                .expect("read audio ws frame");
+                if op == 0x2
+                    && payload.first().copied() == Some(kuku_proto::OP_AUDIO_FRAME)
+                    && let Ok(hdr) = kuku_proto::AudioFrameHeader::decode(&payload)
+                {
+                    return hdr.seq;
+                }
+            }
+        }
+
+        // 1. With both `ws0` (slot 0) and `ws1` (slot 1) open, `ws0` is elected primary audio consumer.
+        let expected_aseq1 = host.push_tone_audio(440.0);
+        assert_eq!(read_first_audio_seq(&mut ws0).await, expected_aseq1);
+
+        // 2. Close `ws0` AND unsubscribe slot 0 so ONLY `extra_stream_slots` (`slot 1`) remains active;
+        //    host KRP server must continue streaming audio and `ws1` must immediately take over audio!
+        client
+            .unsubscribe_stream_slot(0)
+            .await
+            .expect("unsubscribe slot 0");
+        drop(ws0);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let expected_aseq2 = host.push_tone_audio(660.0);
+        assert_eq!(
+            read_first_audio_seq(&mut ws1).await,
+            expected_aseq2,
+            "secondary slot 1 window must automatically receive OP_AUDIO_FRAME when slot 0 closes"
+        );
+
         client
             .unsubscribe_stream_slot(slot1)
             .await
@@ -1948,7 +2029,6 @@ mod tests {
         assert!(client.frames_for_slot(0).is_some());
 
         drop(ws1);
-        drop(ws0);
         client.disconnect();
         let _ = shut_tx.send(true);
     }

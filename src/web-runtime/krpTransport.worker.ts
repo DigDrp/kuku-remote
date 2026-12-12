@@ -110,6 +110,7 @@ export interface WorkerConnectOptions {
 }
 
 interface RpcWaiter {
+  reqId: number;
   match: (ev: string, data: Record<string, unknown>) => boolean;
   resolve: (data: Record<string, unknown>) => void;
   reject: (err: Error) => void;
@@ -142,6 +143,7 @@ interface WorkerHostSession {
   wireTransportMode: "wss" | HttpWireMode;
   mediaSockets: KrpWireSocket[];
   framePorts: Set<MessagePort>;
+  nextRpcReqId: number;
   waiters: Set<RpcWaiter>;
   latestKeyframePacket: ArrayBuffer | null;
   latestRgbaFramePacket: ArrayBuffer | null;
@@ -441,7 +443,9 @@ function callSessionRpc(
   timeoutMs = 20_000
 ): Promise<Record<string, unknown>> {
   return new Promise<Record<string, unknown>>((resolve, reject) => {
+    const reqId = sess.nextRpcReqId++;
     const waiter: RpcWaiter = {
+      reqId,
       match: matcher,
       resolve: (d) => {
         clearTimeout(waiter.timer);
@@ -460,7 +464,7 @@ function callSessionRpc(
     };
     sess.waiters.add(waiter);
     try {
-      sendSealedJson(wasm, sess, requestObj);
+      sendSealedJson(wasm, sess, { ...requestObj, req_id: reqId });
     } catch (err) {
       clearTimeout(waiter.timer);
       sess.waiters.delete(waiter);
@@ -751,12 +755,17 @@ function handleDecryptedBinaryPacket(
 }
 
 function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): void {
-  let msg: { event?: string; data?: Record<string, unknown> };
+  let msg: { req_id?: number; event?: string; data?: Record<string, unknown> };
   try {
-    msg = JSON.parse(rawJson) as { event?: string; data?: Record<string, unknown> };
+    msg = JSON.parse(rawJson) as {
+      req_id?: number;
+      event?: string;
+      data?: Record<string, unknown>;
+    };
   } catch {
     return;
   }
+  const respId = typeof msg.req_id === "number" ? msg.req_id : null;
   const ev = msg.event ?? "";
   const data = (msg.data ?? {}) as Record<string, unknown>;
 
@@ -786,6 +795,36 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
     const reason = typeof data.message === "string" ? data.message : "session_kicked_by_host";
     teardownSession(sess.hostId, false);
     postWorkerEvent("remote-host-kicked-by-peer", { host_id: sess.hostId, reason });
+    return;
+  }
+
+  if (respId !== null) {
+    if (ev === "app_launch_progress" && Number(data.progress_pct ?? 0) < 100) {
+      return;
+    }
+    for (const w of Array.from(sess.waiters)) {
+      if (w.reqId === respId) {
+        if (ev === "error") {
+          const errCode = typeof data.code === "string" ? data.code : "rpc_error";
+          const errMsg =
+            typeof data.message === "string" ? data.message : "remote_request_failed";
+          w.reject(new Error(`${errCode}: ${errMsg}`));
+        } else if (w.match(ev, data)) {
+          w.resolve(data);
+        } else {
+          w.reject(
+            new Error(
+              `unsupported_rpc_event: peer returned unrecognized KRP event '${ev || "unknown"}'`
+            )
+          );
+        }
+        return;
+      }
+    }
+    return;
+  }
+
+  if (ev === "krp_extension") {
     return;
   }
 
@@ -1294,6 +1333,7 @@ async function connectKrpSessionOverWire(
             wireTransportMode: effectiveSubMode,
             mediaSockets: [],
             framePorts: new Set(),
+            nextRpcReqId: 1,
             waiters: new Set(),
             latestKeyframePacket: null,
             latestRgbaFramePacket: null,
@@ -1869,6 +1909,34 @@ async function dispatchWorkerRpc(
         (ev) => ev === "clipboard_data"
       );
       return typeof d.text === "string" ? d.text : "";
+    }
+
+    case "get_clipboard_bundle": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "");
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        { method: "get_clipboard_bundle", params: { target_id: targetId } },
+        (ev) => ev === "clipboard_data"
+      );
+      const text = typeof d.text === "string" ? d.text : "";
+      const files = Array.isArray(d.files) ? d.files : [];
+      return {
+        kind:
+          typeof d.kind === "string" && d.kind
+            ? d.kind
+            : files.length > 0
+            ? "files"
+            : text
+            ? "text"
+            : "empty",
+        text,
+        files,
+        seq: Number(d.seq ?? 0) || 0,
+        updated_at_ms: Number(d.updated_at_ms ?? 0) || 0,
+        age_ms: typeof d.age_ms === "number" ? d.age_ms : null,
+      };
     }
 
     case "set_clipboard": {

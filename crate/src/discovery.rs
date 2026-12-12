@@ -215,11 +215,24 @@ pub struct PhysicalLanIfaceV4 {
 pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
     #[cfg(unix)]
     {
-        let (entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+        let has_hw_172_19 = entries.iter().any(|e| {
+            !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && (e.name.starts_with("en")
+                    || e.name.starts_with("eth")
+                    || e.name.starts_with("wl"))
+                && is_clash_or_singbox_tun_ipv4(e.ip)
+        });
         let mut ranked: Vec<(u8, PhysicalLanIfaceV4)> = Vec::new();
         for e in entries {
+            let is_tun_v4 =
+                tun_detected && !has_hw_172_19 && is_clash_or_singbox_tun_ipv4(e.ip);
             if !e.is_p2p
                 && !is_virtual_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && !is_tun_v4
                 && is_usable_lan_ipv4(e.ip)
                 && e.ip.is_private()
                 && !is_cgnat_or_sdwan_ipv4(e.ip)
@@ -926,13 +939,50 @@ pub async fn probe_lan_peer_instant(
 fn is_virtual_unix_iface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
-        "utun", "tun", "tap", "wg", "tailscale", "zt", "mihomo", "clash", "meta", "sing",
+        "utun", "tun", "tap", "ppp", "wg", "tailscale", "zt", "mihomo", "clash", "meta", "sing",
         "nekobox", "docker", "podman", "veth", "br-", "virbr", "lxdbr", "lxcbr", "incusbr",
         "cni", "flannel", "cali", "cilium", "vmnet", "vmenet", "vboxnet", "bridge", "awdl",
         "llw", "anpi",
     ]
     .iter()
     .any(|pfx| lower.starts_with(pfx))
+}
+
+#[cfg(unix)]
+fn is_tun_proxy_unix_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "utun", "tun", "ppp", "mihomo", "clash", "meta", "sing", "nekobox",
+    ]
+    .iter()
+    .any(|pfx| lower.starts_with(pfx))
+}
+
+/// Returns `true` when `name` is an Android/Linux/iOS WWAN mobile cellular interface
+/// (`rmnet*`, `v4-rmnet*`, `ccmni*`, `v4-ccmni*`, `pdp_ip*`, `clat*`, `wwan*`).
+///
+/// Cellular interfaces remain eligible as primary physical WAN egress to bypass an active VPN
+/// `tun0`/`utun*` when Wi-Fi/Ethernet is absent, while being strictly excluded from local L2 LAN
+/// broadcast discovery and RFC1918 subnet matching.
+pub fn is_mobile_cellular_unix_iface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        "rmnet",
+        "v4-rmnet",
+        "ccmni",
+        "v4-ccmni",
+        "pdp_ip",
+        "clat",
+        "wwan",
+    ]
+    .iter()
+    .any(|pfx| lower.starts_with(pfx))
+}
+
+#[inline]
+fn is_clash_or_singbox_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 172 && o[1] == 19
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1127,7 +1177,9 @@ fn collect_windows_adapters() -> (Vec<WinIpv4AdapterEntry>, Vec<WinIpv6AdapterEn
                             if !ip.is_unspecified() && !ip.is_loopback() {
                                 let o = ip.octets();
                                 let fake_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-                                if fake_tun {
+                                let clash_sing_tun =
+                                    !is_hw_type && is_clash_or_singbox_tun_ipv4(ip);
+                                if fake_tun || clash_sing_tun {
                                     any_tun_proxy = true;
                                 }
                                 let mask = prefix_len_to_ipv4_mask(u.OnLinkPrefixLength);
@@ -1137,8 +1189,11 @@ fn collect_windows_adapters() -> (Vec<WinIpv4AdapterEntry>, Vec<WinIpv6AdapterEn
                                     mask,
                                     has_gateway,
                                     ipv4_metric: ad.Ipv4Metric,
-                                    is_virtual: is_virtual || fake_tun || is_cgnat_or_sdwan_ipv4(ip),
-                                    is_tun_proxy: is_tun_proxy || fake_tun,
+                                    is_virtual: is_virtual
+                                        || fake_tun
+                                        || clash_sing_tun
+                                        || is_cgnat_or_sdwan_ipv4(ip),
+                                    is_tun_proxy: is_tun_proxy || fake_tun || clash_sing_tun,
                                 });
                             }
                         } else if fam == AF_INET6
@@ -1224,7 +1279,9 @@ fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
                         let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                         let o = ip.octets();
                         if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                            || (is_p2p && (name.starts_with("utun") || name.starts_with("tun") || name.starts_with("ppp")))
+                            || is_tun_proxy_unix_iface_name(&name)
+                            || (is_clash_or_singbox_tun_ipv4(ip)
+                                && (is_p2p || is_virtual_unix_iface_name(&name)))
                         {
                             tun_detected = true;
                         }
@@ -1249,7 +1306,26 @@ fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
                             if_idx,
                             is_p2p,
                         });
-                    } else if is_p2p && (name.starts_with("utun") || name.starts_with("tun")) {
+                    } else if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6 {
+                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                        let segs = v6.segments();
+                        let is_fake_v6 =
+                            segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba);
+                        let is_routed_v6 = !v6.is_loopback()
+                            && !v6.is_unspecified()
+                            && (segs[0] & 0xffc0) != 0xfe80;
+                        if is_fake_v6
+                            || (is_routed_v6 && is_tun_proxy_unix_iface_name(&name))
+                            || (!cfg!(any(target_os = "macos", target_os = "ios"))
+                                && (name.starts_with("tun") || name.starts_with("ppp")))
+                        {
+                            tun_detected = true;
+                        }
+                    } else if !cfg!(any(target_os = "macos", target_os = "ios"))
+                        && is_p2p
+                        && (name.starts_with("tun") || name.starts_with("ppp"))
+                    {
                         tun_detected = true;
                     }
                 }
@@ -1260,13 +1336,47 @@ fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    if !entries.iter().any(|e| !e.is_p2p && !is_virtual_unix_iface_name(&e.name)) {
+    if !entries.iter().any(|e| {
+        !e.is_p2p
+            && !is_virtual_unix_iface_name(&e.name)
+            && !is_mobile_cellular_unix_iface_name(&e.name)
+    }) {
         const SIOCGIFFLAGS: u32 = 0x8913;
         const SIOCGIFADDR: u32 = 0x8915;
         const SIOCGIFNETMASK: u32 = 0x891b;
         const CAND_NAMES: &[&str] = &[
-            "wlan0", "wlan1", "wlan2", "eth0", "eth1", "swlan0", "ap0", "rndis0", "ncm0", "usb0",
-            "tun0", "tun1", "tun2", "ppp0", "wg0", "tailscale0",
+            "wlan0",
+            "wlan1",
+            "wlan2",
+            "eth0",
+            "eth1",
+            "swlan0",
+            "ap0",
+            "rndis0",
+            "ncm0",
+            "usb0",
+            "rmnet_data0",
+            "rmnet_data1",
+            "rmnet_data2",
+            "rmnet_data3",
+            "rmnet0",
+            "rmnet1",
+            "v4-rmnet_data0",
+            "v4-rmnet_data1",
+            "ccmni0",
+            "ccmni1",
+            "ccmni2",
+            "wwan0",
+            "clat4",
+            "clat",
+            "tun0",
+            "tun1",
+            "tun2",
+            "tun3",
+            "tun4",
+            "ppp0",
+            "wg0",
+            "tailscale0",
         ];
         unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
@@ -1360,8 +1470,40 @@ static PRIMARY_PHYS_EGRESS_V6_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Option<(Instant, Option<(std::net::Ipv6Addr, Option<u32>)>)>>,
 > = std::sync::OnceLock::new();
 
+static TUN_ADAPTER_ACTIVE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(Instant, bool)>>,
+> = std::sync::OnceLock::new();
+
+/// Returns `true` when an active userspace VPN / proxy TUN adapter (`tun*`, `utun*` with routed IP,
+/// `Wintun`, `Clash`, `Mihomo`, `Sing-box`, `198.18.0.0/15` Fake-IP, etc.) is present on the host.
+pub fn is_any_tun_adapter_active() -> bool {
+    let cache = TUN_ADAPTER_ACTIVE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, cached)) = *guard
+        && ts.elapsed() < TUN_PHYS_EGRESS_CACHE_TTL
+    {
+        return cached;
+    }
+
+    #[cfg(unix)]
+    let active = collect_unix_ipv4_ifaces_and_tun_state().1;
+    #[cfg(target_os = "windows")]
+    let active = {
+        let (adapters, _, tun_flag) = collect_windows_adapters();
+        tun_flag || adapters.iter().any(|a| a.is_tun_proxy)
+    };
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    let active = false;
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), active));
+    }
+    active
+}
+
 /// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Fake-IP TUN)
-/// is active on the host, returns the primary physical Ethernet/Wi-Fi NIC `(local_ipv4, optional_ifindex)`.
+/// is active on the host, returns the primary physical Ethernet/Wi-Fi (or mobile cellular WWAN when
+/// Wi-Fi/Ethernet is offline) NIC `(local_ipv4, optional_ifindex)`.
 pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
     let cache = PRIMARY_PHYS_EGRESS_V4_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock()
@@ -1380,12 +1522,15 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
             }
             let mut best_phys: Option<(u8, std::net::Ipv4Addr, Option<u32>)> = None;
             for e in entries {
-                if !e.is_p2p
+                let is_cellular = is_mobile_cellular_unix_iface_name(&e.name);
+                if (!e.is_p2p || is_cellular)
                     && is_usable_lan_ipv4(e.ip)
-                    && !is_cgnat_or_sdwan_ipv4(e.ip)
+                    && (is_cellular || !is_cgnat_or_sdwan_ipv4(e.ip))
                     && !is_virtual_unix_iface_name(&e.name)
                 {
-                    let rank = if e.name.starts_with("en")
+                    let rank = if is_cellular {
+                        2u8
+                    } else if e.name.starts_with("en")
                         || e.name.starts_with("eth")
                         || e.name.starts_with("wl")
                     {
@@ -1460,10 +1605,9 @@ pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6
                             } else {
                                 CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
                             };
-                            if is_p2p
-                                && (name.starts_with("utun")
-                                    || name.starts_with("tun")
-                                    || name.starts_with("ppp"))
+                            if !cfg!(any(target_os = "macos", target_os = "ios"))
+                                && is_p2p
+                                && (name.starts_with("tun") || name.starts_with("ppp"))
                             {
                                 tun_detected = true;
                             }
@@ -1471,15 +1615,25 @@ pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6
                                 let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                                 let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                                 let segs = v6.segments();
-                                if segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba) {
+                                let is_fake_v6 = segs[0] == 0xfc00
+                                    || (segs[0] == 0xfdfe && segs[1] == 0xdcba);
+                                let is_routed_v6 = !v6.is_loopback()
+                                    && !v6.is_unspecified()
+                                    && (segs[0] & 0xffc0) != 0xfe80;
+                                if is_fake_v6
+                                    || (is_routed_v6 && is_tun_proxy_unix_iface_name(&name))
+                                {
                                     tun_detected = true;
                                 }
-                                if !is_p2p
+                                let is_cellular = is_mobile_cellular_unix_iface_name(&name);
+                                if (!is_p2p || is_cellular)
                                     && sin6.sin6_scope_id == 0
                                     && is_global_unicast_ipv6(v6)
                                     && !is_virtual_unix_iface_name(&name)
                                 {
-                                    let rank = if name.starts_with("en")
+                                    let rank = if is_cellular {
+                                        2u8
+                                    } else if name.starts_with("en")
                                         || name.starts_with("eth")
                                         || name.starts_with("wl")
                                     {
@@ -1552,7 +1706,12 @@ pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6
                     let idx_opt = u32::from_str_radix(hex_idx, 16)
                         .ok()
                         .filter(|&n| n > 0);
-                    let rank = if name.starts_with("eth") || name.starts_with("wl") || name.starts_with("en") {
+                    let rank = if is_mobile_cellular_unix_iface_name(name) {
+                        2u8
+                    } else if name.starts_with("eth")
+                        || name.starts_with("wl")
+                        || name.starts_with("en")
+                    {
                         0u8
                     } else {
                         1u8
@@ -1601,28 +1760,43 @@ pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6
 pub fn find_local_physical_lan_bind_v4(
     peer_v4: std::net::Ipv4Addr,
 ) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
-    if peer_v4.is_loopback() || !peer_v4.is_private() || is_cgnat_or_sdwan_ipv4(peer_v4) {
+    let po = peer_v4.octets();
+    if peer_v4.is_loopback()
+        || (!peer_v4.is_private() && !peer_v4.is_link_local())
+        || (po[0] == 198 && (po[1] == 18 || po[1] == 19))
+        || is_cgnat_or_sdwan_ipv4(peer_v4)
+    {
         return None;
     }
     #[cfg(unix)]
     {
-        let peer_u32 = u32::from_be_bytes(peer_v4.octets());
-        let (entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+        let peer_u32 = u32::from_be_bytes(po);
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
         let mut found: Option<(u8, std::net::Ipv4Addr, Option<u32>)> = None;
         for e in entries {
-            if !e.is_p2p && !is_virtual_unix_iface_name(&e.name) && is_usable_lan_ipv4(e.ip) {
+            let is_hw_lan_name =
+                e.name.starts_with("en") || e.name.starts_with("eth") || e.name.starts_with("wl");
+            let is_tun_v4 =
+                tun_detected && !is_hw_lan_name && is_clash_or_singbox_tun_ipv4(e.ip);
+            if !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && !is_tun_v4
+                && (is_usable_lan_ipv4(e.ip) || (peer_v4.is_link_local() && e.ip.is_link_local()))
+            {
                 let local_u32 = u32::from_be_bytes(e.ip.octets());
                 let raw_mask = u32::from_be_bytes(e.mask.octets());
-                let mask_u32 = if raw_mask == 0 { 0xFFFF_FF00 } else { raw_mask };
-                if (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
-                    let rank = if e.name.starts_with("en")
-                        || e.name.starts_with("eth")
-                        || e.name.starts_with("wl")
-                    {
-                        0u8
+                let mask_u32 = if raw_mask == 0 {
+                    if e.ip.is_link_local() {
+                        0xFFFF_0000
                     } else {
-                        1u8
-                    };
+                        0xFFFF_FF00
+                    }
+                } else {
+                    raw_mask
+                };
+                if (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
+                    let rank = if is_hw_lan_name { 0u8 } else { 1u8 };
                     if found.as_ref().is_none_or(|(r, _, _)| rank < *r) {
                         found = Some((rank, e.ip, e.if_idx));
                     }
@@ -1633,10 +1807,13 @@ pub fn find_local_physical_lan_bind_v4(
     }
     #[cfg(target_os = "windows")]
     {
-        let peer_u32 = u32::from_be_bytes(peer_v4.octets());
+        let peer_u32 = u32::from_be_bytes(po);
         let mut best: Option<WinIpv4AdapterEntry> = None;
         for ad in collect_windows_ipv4_adapters() {
-            if !ad.is_virtual && is_usable_lan_ipv4(ad.ip) {
+            if !ad.is_virtual
+                && !ad.is_tun_proxy
+                && (is_usable_lan_ipv4(ad.ip) || (peer_v4.is_link_local() && ad.ip.is_link_local()))
+            {
                 let local_u32 = u32::from_be_bytes(ad.ip.octets());
                 let mask_u32 = u32::from_be_bytes(ad.mask.octets());
                 if mask_u32 != 0 && (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
@@ -1658,8 +1835,8 @@ pub fn find_local_physical_lan_bind_v4(
 }
 
 /// Finds a matching **virtual / SD-WAN / VPN** NIC (`100.64.0.0/10` overlay mesh, virtual L2/L3 adapter,
-/// or corporate `utun`/`Wintun`/`tun0`) on the same subnet as `peer_v4` so connections seamlessly fall
-/// back to virtual-NIC P2P whenever physical-NIC direct reachability is unavailable.
+/// or corporate SD-WAN) on the same subnet as `peer_v4` so connections seamlessly fall back to
+/// virtual-NIC P2P whenever physical-NIC direct reachability is unavailable.
 pub fn find_local_virtual_nic_bind_v4(
     peer_v4: std::net::Ipv4Addr,
 ) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
@@ -1669,9 +1846,15 @@ pub fn find_local_virtual_nic_bind_v4(
     #[cfg(unix)]
     {
         let peer_u32 = u32::from_be_bytes(peer_v4.octets());
-        let (entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
         for e in entries {
-            if (e.is_p2p || is_virtual_unix_iface_name(&e.name)) && is_usable_lan_ipv4(e.ip) {
+            let is_tailscale_utun = e.name.starts_with("utun") && is_cgnat_or_sdwan_ipv4(e.ip);
+            if (e.is_p2p || is_virtual_unix_iface_name(&e.name))
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && (!is_tun_proxy_unix_iface_name(&e.name) || is_tailscale_utun)
+                && !(tun_detected && is_clash_or_singbox_tun_ipv4(e.ip))
+                && is_usable_lan_ipv4(e.ip)
+            {
                 let local_u32 = u32::from_be_bytes(e.ip.octets());
                 let raw_m = u32::from_be_bytes(e.mask.octets());
                 let mask_u32 = if raw_m == 0 || (raw_m == 0xFFFF_FFFF && is_cgnat_or_sdwan_ipv4(e.ip)) {
@@ -1840,6 +2023,11 @@ pub fn invalidate_local_lan_ip_cache() {
     {
         *g = None;
     }
+    if let Some(tun_lock) = TUN_ADAPTER_ACTIVE_CACHE.get()
+        && let Ok(mut g) = tun_lock.lock()
+    {
+        *g = None;
+    }
 }
 
 fn probe_udp_route_v4(target: SocketAddr) -> Option<std::net::Ipv4Addr> {
@@ -1864,14 +2052,23 @@ fn probe_fallback_udp_routes(
     raw_ips: &mut Vec<std::net::IpAddr>,
     excluded_v4s: &[std::net::Ipv4Addr],
 ) {
-    for probe in [
-        SocketAddr::from(([192, 168, 255, 254], 1)),
-        SocketAddr::from(([10, 255, 255, 254], 1)),
-        SocketAddr::from(([223, 5, 5, 5], 80)),
-        SocketAddr::from(([8, 8, 8, 8], 80)),
+    let tun_active = is_any_tun_adapter_active();
+    let has_phys_172_19 = raw_ips.iter().any(|ip| {
+        matches!(ip, std::net::IpAddr::V4(ip4) if is_clash_or_singbox_tun_ipv4(*ip4))
+    });
+    for (probe, is_wan_default_probe) in [
+        (SocketAddr::from(([192, 168, 255, 254], 1)), false),
+        (SocketAddr::from(([10, 255, 255, 254], 1)), false),
+        (SocketAddr::from(([223, 5, 5, 5], 80)), true),
+        (SocketAddr::from(([8, 8, 8, 8], 80)), true),
     ] {
+        if tun_active && is_wan_default_probe {
+            continue;
+        }
         if let Some(v4) = probe_udp_route_v4(probe)
+            && is_usable_lan_ipv4(v4)
             && !excluded_v4s.contains(&v4)
+            && !(tun_active && !has_phys_172_19 && is_clash_or_singbox_tun_ipv4(v4))
         {
             let ip = std::net::IpAddr::V4(v4);
             if !raw_ips.contains(&ip) {
@@ -1885,6 +2082,10 @@ fn probe_fallback_udp_routes(
         SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 53)),
     ] {
         if let Some(v6) = probe_udp_route_v6(v6_probe) {
+            let is_overlay_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
+            if tun_active && !is_global_unicast_ipv6(v6) && !is_overlay_v6 {
+                continue;
+            }
             let ip = std::net::IpAddr::V6(v6);
             if !raw_ips.contains(&ip) {
                 raw_ips.push(ip);
@@ -1897,21 +2098,61 @@ fn probe_fallback_udp_routes(
 fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
     use std::ffi::CStr;
     let mut candidates: Vec<(u8, std::net::IpAddr)> = Vec::new();
-    let (v4_entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+    let mut excluded_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
+    let (v4_entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+    let has_hw_172_19 = v4_entries.iter().any(|e| {
+        !e.is_p2p
+            && !is_virtual_unix_iface_name(&e.name)
+            && !is_mobile_cellular_unix_iface_name(&e.name)
+            && (e.name.starts_with("en")
+                || e.name.starts_with("eth")
+                || e.name.starts_with("wlan")
+                || e.name.starts_with("wl"))
+            && is_clash_or_singbox_tun_ipv4(e.ip)
+    });
     for e in v4_entries {
-        let is_physical_iface = e.name.starts_with("en")
-            || e.name.starts_with("eth")
-            || e.name.starts_with("wlan")
-            || e.name.starts_with("wl");
-        let is_sdwan_iface = e.name.starts_with("tailscale")
-            || e.name.starts_with("wg")
-            || e.name.starts_with("zt")
-            || e.name.starts_with("utun");
-        if is_usable_lan_ipv4(e.ip) && (!e.is_p2p || (is_sdwan_iface && is_cgnat_or_sdwan_ipv4(e.ip))) {
+        let lower_name = e.name.to_ascii_lowercase();
+        let is_physical_iface = lower_name.starts_with("en")
+            || lower_name.starts_with("eth")
+            || lower_name.starts_with("wlan")
+            || lower_name.starts_with("wl");
+        let is_cellular_iface = is_mobile_cellular_unix_iface_name(&e.name);
+        let is_sdwan_iface = lower_name.starts_with("tailscale")
+            || lower_name.starts_with("wg")
+            || lower_name.starts_with("zt")
+            || lower_name.starts_with("utun");
+        let is_sdwan_cgnat = is_sdwan_iface && is_cgnat_or_sdwan_ipv4(e.ip);
+        let is_excluded_virtual = (is_tun_proxy_unix_iface_name(&e.name) && !is_sdwan_cgnat)
+            || [
+                "docker", "podman", "veth", "cni", "flannel", "cali", "cilium", "awdl", "llw",
+                "anpi",
+            ]
+            .iter()
+            .any(|pfx| lower_name.starts_with(pfx));
+        let is_leaked_clash_tun = (tun_detected || is_virtual_unix_iface_name(&e.name) || e.is_p2p)
+            && !has_hw_172_19
+            && is_clash_or_singbox_tun_ipv4(e.ip);
+
+        if is_cellular_iface
+            || is_excluded_virtual
+            || is_leaked_clash_tun
+            || (e.is_p2p && !is_sdwan_cgnat)
+        {
+            if !excluded_v4s.contains(&e.ip) {
+                excluded_v4s.push(e.ip);
+            }
+            continue;
+        }
+
+        if is_usable_lan_ipv4(e.ip) {
             let prio = if e.is_p2p {
                 2
             } else {
-                match (e.ip.is_private(), is_physical_iface, e.name.starts_with("bridge")) {
+                match (
+                    e.ip.is_private(),
+                    is_physical_iface,
+                    lower_name.starts_with("bridge"),
+                ) {
                     (true, true, false) => 0,
                     (true, false, false) => 1,
                     (true, _, true) => 3,
@@ -1950,10 +2191,17 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
                     let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                     let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                     let is_overlay_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
-                    if sin6.sin6_scope_id == 0
-                        && is_usable_direct_ipv6(v6)
-                        && (!is_p2p || is_overlay_v6)
-                    {
+                    let is_non_tun_ula = !is_overlay_v6
+                        && !is_global_unicast_ipv6(v6)
+                        && !is_virtual_unix_iface_name(&name)
+                        && !is_mobile_cellular_unix_iface_name(&name)
+                        && !is_p2p;
+                    let allow_v6 = (is_global_unicast_ipv6(v6)
+                        && !is_p2p
+                        && !is_virtual_unix_iface_name(&name))
+                        || is_overlay_v6
+                        || is_non_tun_ula;
+                    if sin6.sin6_scope_id == 0 && is_usable_direct_ipv6(v6) && allow_v6 {
                         let prio = if is_physical_iface { 2 } else { 3 };
                         candidates.push((prio, std::net::IpAddr::V6(v6)));
                     }
@@ -1970,7 +2218,7 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
             out.push(ip);
         }
     }
-    probe_fallback_udp_routes(&mut out, &[]);
+    probe_fallback_udp_routes(&mut out, &excluded_v4s);
     out
 }
 
@@ -2186,6 +2434,149 @@ pub fn cap_ipv6_addrs_per_64_prefix(addrs: Vec<String>, max_per_prefix: usize) -
     out
 }
 
+fn collect_local_non_tun_lan_ipv6_prefixes_64() -> Vec<[u16; 4]> {
+    let mut prefixes: Vec<[u16; 4]> = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        unsafe {
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    let flags = ifa.ifa_flags as i32;
+                    let is_up = (flags & libc::IFF_UP) != 0;
+                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
+                    if is_up
+                        && !is_loopback
+                        && !is_p2p
+                        && !ifa.ifa_addr.is_null()
+                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6
+                    {
+                        let name = if ifa.ifa_name.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
+                        };
+                        if !is_virtual_unix_iface_name(&name)
+                            && !is_mobile_cellular_unix_iface_name(&name)
+                        {
+                            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                            let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                            let s = v6.segments();
+                            if sin6.sin6_scope_id == 0
+                                && is_usable_direct_ipv6(v6)
+                                && !(s[0] == 0xfd7a && s[1] == 0x115c)
+                            {
+                                let p = [s[0], s[1], s[2], s[3]];
+                                if !prefixes.contains(&p) {
+                                    prefixes.push(p);
+                                }
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if prefixes.is_empty()
+            && let Ok(inet6_txt) = std::fs::read_to_string("/proc/net/if_inet6")
+        {
+            for line in inet6_txt.lines() {
+                let mut cols = line.split_whitespace();
+                let (
+                    Some(hex_ip),
+                    Some(_hex_idx),
+                    Some(_plen),
+                    Some(hex_scope),
+                    Some(hex_flags),
+                    Some(name),
+                ) = (
+                    cols.next(),
+                    cols.next(),
+                    cols.next(),
+                    cols.next(),
+                    cols.next(),
+                    cols.next(),
+                )
+                else {
+                    continue;
+                };
+                if hex_ip.len() != 32
+                    || is_virtual_unix_iface_name(name)
+                    || is_mobile_cellular_unix_iface_name(name)
+                {
+                    continue;
+                }
+                let scope = u8::from_str_radix(hex_scope, 16).unwrap_or(0xff);
+                let ifa_flags = u8::from_str_radix(hex_flags, 16).unwrap_or(0xff);
+                if scope != 0 || (ifa_flags & 0xe0) != 0 {
+                    continue;
+                }
+                let mut oct = [0u8; 16];
+                let mut ok_hex = true;
+                for (i, slot) in oct.iter_mut().enumerate() {
+                    match u8::from_str_radix(&hex_ip[i * 2..i * 2 + 2], 16) {
+                        Ok(b) => *slot = b,
+                        Err(_) => {
+                            ok_hex = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok_hex {
+                    continue;
+                }
+                let v6 = std::net::Ipv6Addr::from(oct);
+                let s = v6.segments();
+                if is_usable_direct_ipv6(v6) && !(s[0] == 0xfd7a && s[1] == 0x115c) {
+                    let p = [s[0], s[1], s[2], s[3]];
+                    if !prefixes.contains(&p) {
+                        prefixes.push(p);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (_, v6_adapters, _) = collect_windows_adapters();
+        for ad in v6_adapters {
+            let s = ad.ip.segments();
+            if ad.is_physical
+                && is_usable_direct_ipv6(ad.ip)
+                && !(s[0] == 0xfd7a && s[1] == 0x115c)
+            {
+                let p = [s[0], s[1], s[2], s[3]];
+                if !prefixes.contains(&p) {
+                    prefixes.push(p);
+                }
+            }
+        }
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    {
+        for ip in detect_local_lan_raw_ips() {
+            if let std::net::IpAddr::V6(v6) = ip
+                && is_usable_direct_ipv6(v6)
+            {
+                let s = v6.segments();
+                if !(s[0] == 0xfd7a && s[1] == 0x115c) {
+                    let p = [s[0], s[1], s[2], s[3]];
+                    if !prefixes.contains(&p) {
+                        prefixes.push(p);
+                    }
+                }
+            }
+        }
+    }
+    prefixes
+}
+
 fn cached_local_global_ipv6_prefixes_64() -> Vec<[u16; 4]> {
     let lock = LOCAL_GLOBAL_IPV6_PREFIXES_CACHE.get_or_init(|| std::sync::RwLock::new(None));
     if let Ok(g) = lock.read()
@@ -2194,28 +2585,51 @@ fn cached_local_global_ipv6_prefixes_64() -> Vec<[u16; 4]> {
     {
         return prefixes.clone();
     }
-    let mut prefixes: Vec<[u16; 4]> = Vec::new();
-    for ip in detect_local_lan_raw_ips() {
-        if let std::net::IpAddr::V6(v6) = ip
-            && is_usable_direct_ipv6(v6)
-        {
-            let s = v6.segments();
-            let p = [s[0], s[1], s[2], s[3]];
-            if !prefixes.contains(&p) {
-                prefixes.push(p);
-            }
-        }
-    }
+    let prefixes = collect_local_non_tun_lan_ipv6_prefixes_64();
     if let Ok(mut w) = lock.write() {
         *w = Some((Instant::now(), prefixes.clone()));
     }
     prefixes
 }
 
-/// Returns `true` when `endpoint` is a direct local LAN connection (RFC1918 private IPv4, loopback,
-/// link-local, `.local` mDNS, LAN ULA `fd00::/8`, or same-`/64` on-link Global IPv6, including
-/// `"udp://192.168.x.x:port"` and direct `"ws://192.168.x.x:port"`). Relay tunnels (`via_relay == true`
-/// or `/v1/relay` WebSocket URLs) and `100.64.0.0/10` / `fd7a:115c::/32` SD-WAN overlays return `false`.
+fn is_ipv4_on_local_lan(v4: std::net::Ipv4Addr) -> bool {
+    if v4.is_loopback() {
+        return true;
+    }
+    let o = v4.octets();
+    if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || is_cgnat_or_sdwan_ipv4(v4)
+        || (is_clash_or_singbox_tun_ipv4(v4) && is_any_tun_adapter_active())
+    {
+        return false;
+    }
+    if !v4.is_private() && !v4.is_link_local() {
+        return false;
+    }
+    if find_local_physical_lan_bind_v4(v4).is_some() {
+        return true;
+    }
+    if collect_all_physical_lan_ifaces_v4().is_empty() {
+        let tun_active = is_any_tun_adapter_active();
+        return detect_local_lan_raw_ips().into_iter().any(|ip| match ip {
+            std::net::IpAddr::V4(local_v4) => {
+                let is_tun_v4 = tun_active && is_clash_or_singbox_tun_ipv4(local_v4);
+                !is_cgnat_or_sdwan_ipv4(local_v4)
+                    && !is_tun_v4
+                    && local_v4.octets()[..3] == o[..3]
+            }
+            std::net::IpAddr::V6(_) => false,
+        });
+    }
+    false
+}
+
+/// Returns `true` when `endpoint` is a direct local physical-LAN connection (loopback, `.local` mDNS,
+/// IPv6 link-local `fe80::/10`, RFC1918/link-local IPv4 matching an active non-TUN non-cellular
+/// physical LAN subnet, or Global/ULA IPv6 sharing a `/64` prefix with an active non-TUN local NIC).
+/// Relay tunnels (`via_relay == true` or `/v1/relay` URLs), VPN TUN subnets (`198.18.0.0/15`,
+/// `172.19.0.0/16`), mobile carrier CGNAT (`100.64.0.0/10` / cellular `10.x`), and `fd7a:115c::/32`
+/// SD-WAN overlays return `false`.
 pub fn is_endpoint_on_local_lan(endpoint: &str, via_relay: bool) -> bool {
     if via_relay {
         return false;
@@ -2266,19 +2680,10 @@ pub fn is_endpoint_on_local_lan(endpoint: &str, via_relay: bool) -> bool {
     };
 
     match ip_opt {
-        Some(std::net::IpAddr::V4(v4)) => {
-            if is_cgnat_or_sdwan_ipv4(v4) {
-                false
-            } else {
-                v4.is_loopback() || v4.is_link_local() || v4.is_private()
-            }
-        }
+        Some(std::net::IpAddr::V4(v4)) => is_ipv4_on_local_lan(v4),
         Some(std::net::IpAddr::V6(v6)) => {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return !is_cgnat_or_sdwan_ipv4(mapped_v4)
-                    && (mapped_v4.is_loopback()
-                        || mapped_v4.is_link_local()
-                        || mapped_v4.is_private());
+                return is_ipv4_on_local_lan(mapped_v4);
             }
             if v6.is_loopback() {
                 return true;
@@ -2289,9 +2694,6 @@ pub fn is_endpoint_on_local_lan(endpoint: &str, via_relay: bool) -> bool {
             }
             if segs[0] == 0xfd7a && segs[1] == 0x115c {
                 return false;
-            }
-            if (segs[0] & 0xff00) == 0xfd00 && is_usable_direct_ipv6(v6) {
-                return true;
             }
             if is_usable_direct_ipv6(v6) {
                 let prefix = [segs[0], segs[1], segs[2], segs[3]];
@@ -2422,22 +2824,96 @@ mod tests {
             ]
         );
 
-        assert!(is_endpoint_on_local_lan("192.168.1.6:17582", false));
-        assert!(is_endpoint_on_local_lan("udp://192.168.1.6:17582", false));
-        assert!(is_endpoint_on_local_lan("tcp://172.16.8.9:17582", false));
-        assert!(is_endpoint_on_local_lan("ws://10.0.1.8:17582", false));
+        assert!(is_endpoint_on_local_lan("127.0.0.1:17582", false));
+        assert!(is_endpoint_on_local_lan("udp://127.0.0.1:17582", false));
+        assert!(is_endpoint_on_local_lan("tcp://127.0.0.1:17582", false));
+        assert!(is_endpoint_on_local_lan("ws://[::1]:17582", false));
         assert!(is_endpoint_on_local_lan("[fe80::1%en0]:17582", false));
-        assert!(is_endpoint_on_local_lan("[::ffff:192.168.3.4]:17582", false));
+        assert!(is_endpoint_on_local_lan("[::ffff:127.0.0.1]:17582", false));
         assert!(is_endpoint_on_local_lan("mac-mini.local:17582", false));
-        assert!(!is_endpoint_on_local_lan("192.168.1.6:17582", true));
+        assert!(!is_endpoint_on_local_lan("127.0.0.1:17582", true));
         assert!(!is_endpoint_on_local_lan(
             "ws://192.168.1.50:17690/v1/self-relay?room=abc",
             false
         ));
+        assert!(!is_endpoint_on_local_lan("198.18.0.1:17582", false));
         assert!(!is_endpoint_on_local_lan("100.81.12.3:17582", false));
         assert!(!is_endpoint_on_local_lan("[::ffff:100.81.12.3]:17582", false));
         assert!(!is_endpoint_on_local_lan("[fd7a:115c:a1e0::99]:17582", false));
         assert!(!is_endpoint_on_local_lan("udp://112.48.75.107:46204", false));
+
+        for iface in collect_all_physical_lan_ifaces_v4() {
+            let mask_u32 = u32::from_be_bytes(iface.mask.octets());
+            if mask_u32 != 0xFFFF_FFFF {
+                let same_sub_peer = Ipv4Addr::from(u32::from_be_bytes(iface.ip.octets()) ^ 1);
+                if same_sub_peer != iface.ip {
+                    assert!(is_endpoint_on_local_lan(
+                        &format!("{same_sub_peer}:17582"),
+                        false
+                    ));
+                    assert!(is_endpoint_on_local_lan(
+                        &format!("udp://{same_sub_peer}:17582"),
+                        false
+                    ));
+                    assert!(is_endpoint_on_local_lan(
+                        &format!("[::ffff:{same_sub_peer}]:17582"),
+                        false
+                    ));
+                    assert!(!is_endpoint_on_local_lan(
+                        &format!("{same_sub_peer}:17582"),
+                        true
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_clash_tun_cellular_cgnat_and_unmatched_ula_from_local_lan() {
+        for cell in [
+            "rmnet_data0",
+            "rmnet0",
+            "v4-rmnet_data0",
+            "ccmni0",
+            "v4-ccmni1",
+            "pdp_ip0",
+            "clat4",
+            "wwan0",
+        ] {
+            assert!(
+                is_mobile_cellular_unix_iface_name(cell),
+                "{cell} must be recognized as mobile cellular WWAN"
+            );
+        }
+        for non_cell in ["wlan0", "en0", "eth0", "tun0", "utun0", "tailscale0", "bridge0"] {
+            assert!(
+                !is_mobile_cellular_unix_iface_name(non_cell),
+                "{non_cell} must NOT be classified as mobile cellular WWAN"
+            );
+        }
+
+        if find_local_physical_lan_bind_v4(Ipv4Addr::new(172, 19, 0, 1)).is_none()
+            || is_any_tun_adapter_active()
+        {
+            assert!(!is_endpoint_on_local_lan("172.19.0.1:17582", false));
+            assert!(!is_endpoint_on_local_lan("udp://172.19.0.1:17582", false));
+            assert!(!is_endpoint_on_local_lan("[::ffff:172.19.0.1]:17582", false));
+        }
+        if find_local_physical_lan_bind_v4(Ipv4Addr::new(10, 120, 45, 67)).is_none() {
+            assert!(!is_endpoint_on_local_lan("10.120.45.67:17582", false));
+            assert!(!is_endpoint_on_local_lan("udp://10.120.45.67:17582", false));
+        }
+        if !cached_local_global_ipv6_prefixes_64().contains(&[0xfd12, 0x3456, 0x789a, 0xbcde]) {
+            assert!(!is_endpoint_on_local_lan(
+                "[fd12:3456:789a:bcde::1]:17582",
+                false
+            ));
+            assert!(!is_endpoint_on_local_lan(
+                "udp://[fd12:3456:789a:bcde::1]:17582",
+                false
+            ));
+        }
     }
 
     #[test]

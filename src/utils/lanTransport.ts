@@ -16,6 +16,20 @@ export type TransportTier = "lan" | "p2p" | "relay";
 
 function isPrivateIpv4Host(host: string): boolean {
   if (
+    host.startsWith("198.18.") ||
+    host.startsWith("198.19.") ||
+    host.startsWith("172.19.")
+  ) {
+    return false;
+  }
+  const m100 = /^100\.(\d{1,3})\./.exec(host);
+  if (m100) {
+    const second100 = Number(m100[1]);
+    if (second100 >= 64 && second100 <= 127) {
+      return false;
+    }
+  }
+  if (
     host.startsWith("127.") ||
     host.startsWith("10.") ||
     host.startsWith("192.168.") ||
@@ -23,22 +37,20 @@ function isPrivateIpv4Host(host: string): boolean {
   ) {
     return true;
   }
-  if (host.startsWith("198.18.") || host.startsWith("198.19.")) {
-    return false;
-  }
   const m172 = /^172\.(\d{1,3})\./.exec(host);
   if (m172) {
     const second = Number(m172[1]);
-    return second >= 16 && second <= 31;
+    return second >= 16 && second <= 31 && second !== 19;
   }
   return false;
 }
 
 /**
- * Returns true when `rawAddr` is a direct local LAN endpoint (RFC1918 private IPv4, loopback,
- * link-local, `.local` mDNS, or non-overlay LAN ULA `fd00::/8`, including `udp://192.168.x.x:port`
- * and direct `ws://192.168.x.x:port`). Relay URLs (`/v1/relay`, `/v1/self-relay`), Fake-IP pools,
- * and CGNAT/SD-WAN overlays (`100.64.0.0/10`, `fd7a:115c::/32`) return false.
+ * Returns true when `rawAddr` is a direct local LAN endpoint (RFC1918 private IPv4 excluding
+ * Clash/Sing-box TUN `172.19.0.0/16`, loopback, link-local `169.254.x.x` / `fe80::/10`, or `.local`
+ * mDNS, including `udp://192.168.x.x:port` and direct `ws://192.168.x.x:port`). Relay URLs
+ * (`/v1/relay`, `/v1/self-relay`), Fake-IP pools (`198.18.0.0/15`), CGNAT (`100.64.0.0/10`), and
+ * arbitrary `fc00::/7` / `fd00::/8` ULA prefixes return false unless verified via `host.is_lan === true`.
  */
 export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
   if (!rawAddr) return false;
@@ -97,23 +109,13 @@ export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
   if (isPrivateIpv4Host(host)) {
     return true;
   }
-  if (
-    host.startsWith("fd7a:115c:") ||
-    host.startsWith("fdfe:dcba:") ||
-    host.startsWith("fc00:")
-  ) {
-    return false;
-  }
-  if (host.startsWith("fd")) {
-    return true;
-  }
   return false;
 }
 
 /**
- * Checks whether a connected host session is running directly on the local LAN (honoring both
- * native Rust physical-NIC / same-`/64` Global IPv6 / LAN-hostname `host.is_lan` detection and
- * RFC1918/UDP address parsing).
+ * Checks whether a connected host session is running directly on the local LAN. When native Rust
+ * provides `host.is_lan` (`true` or `false`), that physical-NIC / same-`/64` subnet verdict is
+ * authoritative; `isLanEndpointAddr(host.addr)` is only used as a fallback when `host.is_lan == null`.
  */
 export function isHostOnLan(
   host:
@@ -125,8 +127,8 @@ export function isHostOnLan(
   if (!host || host.transport_kind !== "direct_p2p") {
     return false;
   }
-  if (host.is_lan === true) {
-    return true;
+  if (typeof host.is_lan === "boolean") {
+    return host.is_lan;
   }
   return isLanEndpointAddr(host.addr);
 }
@@ -271,7 +273,9 @@ export function resolveIncomingControllerTransport(
       label: t("hosts.badgeRelayShort"),
     };
   }
-  if (ctrl.is_lan === true || isLanEndpointAddr(ctrl.peer_addr)) {
+  const onLan =
+    typeof ctrl.is_lan === "boolean" ? ctrl.is_lan : isLanEndpointAddr(ctrl.peer_addr);
+  if (onLan) {
     return {
       tier: "lan",
       tone: "lan",

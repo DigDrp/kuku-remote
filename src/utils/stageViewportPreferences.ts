@@ -3,6 +3,12 @@
  * KuKu Remote windows (`main`, `?view=vm`, `?view=settings`) via `localStorage`.
  */
 
+import {
+  normalizeSmartClipboardWindowMinutes,
+  type SmartClipboardWindowMinutes,
+} from "./smartClipboard.ts";
+
+export type { SmartClipboardWindowMinutes };
 export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
 
 export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
@@ -44,6 +50,10 @@ export interface StageShortcutPreferences {
   mobileImeShortcutBarMode: MobileImeShortcutBarMode;
   /** Default screen orientation behavior when entering a remote control session on a mobile device. */
   mobileDefaultOrientation: MobileStageOrientationMode;
+  /** Enables timestamp-aware Smart Clipboard auto-sync upon entering/focusing a remote session and during active control. */
+  smartClipboardEnabled: boolean;
+  /** Freshness window in minutes (`1` | `5` | `15` | `0` for unlimited) for automatic entry/focus clipboard sync. */
+  smartClipboardWindowMinutes: SmartClipboardWindowMinutes;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -63,6 +73,8 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   trackpadGesturePassthrough: true,
   mobileImeShortcutBarMode: "landscape_auto",
   mobileDefaultOrientation: "auto_landscape",
+  smartClipboardEnabled: true,
+  smartClipboardWindowMinutes: 5,
 };
 
 function getStorageSafe(): Storage | null {
@@ -195,6 +207,14 @@ function normalizeStageShortcutPreferences(
       parsed.mobileDefaultOrientation,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
     ),
+    smartClipboardEnabled:
+      typeof parsed.smartClipboardEnabled === "boolean"
+        ? parsed.smartClipboardEnabled
+        : DEFAULT_STAGE_SHORTCUT_PREFS.smartClipboardEnabled,
+    smartClipboardWindowMinutes: normalizeSmartClipboardWindowMinutes(
+      parsed.smartClipboardWindowMinutes,
+      DEFAULT_STAGE_SHORTCUT_PREFS.smartClipboardWindowMinutes
+    ),
   };
 }
 
@@ -258,6 +278,13 @@ export function saveStageShortcutPreferences(
             current.mobileDefaultOrientation
           )
         : current.mobileDefaultOrientation,
+    smartClipboardWindowMinutes:
+      patch.smartClipboardWindowMinutes !== undefined
+        ? normalizeSmartClipboardWindowMinutes(
+            patch.smartClipboardWindowMinutes,
+            current.smartClipboardWindowMinutes
+          )
+        : current.smartClipboardWindowMinutes,
   };
   const storage = getStorageSafe();
   if (storage) {

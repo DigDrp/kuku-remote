@@ -201,6 +201,7 @@ unsafe extern "C" {
         clickable_only: u8,
     ) -> *mut u8;
     fn kuku_macos_set_host_cursor_hidden(hidden: i32) -> i32;
+    fn kuku_macos_clipboard_change_count() -> u64;
     fn kuku_macos_read_clipboard_bundle_json() -> *mut u8;
     fn kuku_macos_write_clipboard_files(
         paths: *const *const std::ffi::c_char,
@@ -513,6 +514,18 @@ impl MacDisplayModeSpec {
     }
 }
 
+#[inline]
+fn is_usable_macos_mode_dimensions(sp: &MacDisplayModeSpec) -> bool {
+    if sp.is_hidpi() {
+        (800..=7680).contains(&sp.width)
+            && (450..=4320).contains(&sp.height)
+            && sp.pixel_width >= 1600
+            && sp.pixel_height >= 900
+    } else {
+        (800..=7680).contains(&sp.width) && (600..=4320).contains(&sp.height)
+    }
+}
+
 struct MacSavedDisplayMode {
     mode_ref: usize,
     spec: MacDisplayModeSpec,
@@ -592,11 +605,14 @@ fn select_best_restore_mode_index(
 }
 
 /// Selects the best candidate index for a requested `(req_w, req_h)` resolution and `hi_dpi_pref`:
-/// - `Some(true)`: Strictly prefers `2x` Retina HiDPI modes (`pixel_width > width`); if `(req_w, req_h)`
-///   only exists as a high-res `1x` pixel mode (e.g. `3840×2160` 1x on a 4K monitor/dummy plug),
-///   automatically converts to the pixel-equivalent `(req_w / 2, req_h / 2)` `2x` HiDPI mode
-///   (`1920×1080` @ `3840×2160` backing pixels) just like RustDesk!
-/// - `Some(false)`: Strictly prefers unscaled `1x` Low-DPI modes (`pixel_width == width`).
+/// - `Some(true)`: Strictly requires `2x` Retina HiDPI modes (`pixel_width > width`); never silently
+///   falls back to `1x` Low-DPI (`None` when the display exposes zero usable HiDPI modes). When
+///   `(req_w, req_h)` only exists as a `1x` pixel mode (`>= 1600×900`, e.g. `1920×1080`, `2560×1440`,
+///   `3840×2160`), converts to pixel-equivalent `(req_w / 2, req_h / 2)` `2x` HiDPI while preferring
+///   higher-logical-resolution native 2K HiDPI (`1280×720 @ 2560×1440`) if a 2K display was running
+///   at non-native `1920×1080` `1x`.
+/// - `Some(false)`: Strictly prefers unscaled `1x` Low-DPI modes (`pixel_width == width`), converting
+///   `(req_w, req_h)` `2x` modes without a matching `1x` logical mode back to `(req_w * 2, req_h * 2)` `1x`.
 /// - `None`: Auto-prefers `2x` Retina HiDPI modes whenever available.
 fn select_best_target_mode_index(
     req_w: u32,
@@ -639,37 +655,76 @@ fn select_best_target_mode_index(
     }
 
     // RustDesk-style automatic Retina pixel conversion when user explicitly enables HiDPI on a
-    // 1x 2K/4K display (e.g. `3840×2160` 1x -> `1920×1080` 2x HiDPI @ `3840×2160` native pixels):
-    if hi_dpi_pref == Some(true) && req_w >= 1600 && req_h >= 1200 {
+    // 1x 1080p/2K/4K display (e.g. `1920×1080` -> `960×540 @ 1920×1080`, `2560×1440` -> `1280×720 @ 2560×1440`,
+    // `3840×2160` -> `1920×1080 @ 3840×2160`), unless a 2K+ monitor running at non-native `< 2560×1440` 1x
+    // offers a higher-logical-resolution HiDPI mode `<= (req_w, req_h)` (e.g. `1280×720 @ 2560×1440`):
+    if hi_dpi_pref == Some(true) && req_w >= 1600 && req_h >= 900 {
         let half_w = req_w / 2;
         let half_h = req_h / 2;
-        let mut best_half_hidpi: Option<(usize, u64)> = None;
+        let has_higher_hidpi_le_req = candidates.iter().any(|c| {
+            c.is_hidpi()
+                && is_usable_macos_mode_dimensions(c)
+                && ((half_w + 1)..=req_w).contains(&c.width)
+                && ((half_h + 1)..=req_h).contains(&c.height)
+        });
+        if req_w >= 2560 || req_h >= 1440 || !has_higher_hidpi_le_req {
+            let mut best_half_hidpi: Option<(usize, u64)> = None;
+            for (idx, c) in candidates.iter().enumerate() {
+                if c.is_hidpi()
+                    && is_usable_macos_mode_dimensions(c)
+                    && ((c.width == half_w && c.height == half_h)
+                        || (c.pixel_width == req_w && c.pixel_height == req_h))
+                {
+                    let px_bonus = ((u64::from(c.pixel_width) * u64::from(c.pixel_height)) / 1024)
+                        .min(5_000_000);
+                    let hz_bonus = u64::from(c.refresh_rate_milli.clamp(30_000, 240_000));
+                    let score = 20_000_000 + px_bonus + hz_bonus;
+                    if best_half_hidpi.is_none_or(|(_, b)| score > b) {
+                        best_half_hidpi = Some((idx, score));
+                    }
+                }
+            }
+            if let Some((idx, _)) = best_half_hidpi {
+                return Some(idx);
+            }
+        }
+    }
+
+    // Conversely, when explicitly disabling HiDPI (`Some(false)`) and `(req_w, req_h)` only had a
+    // HiDPI mode (or no exact 1x mode, such as `960×540 @ 1920×1080`), convert back to the
+    // pixel-equivalent `(req_w * 2, req_h * 2)` native `1x` mode before general `1x` best-fit:
+    if hi_dpi_pref == Some(false)
+        && let (Some(dbl_w), Some(dbl_h)) = (req_w.checked_mul(2), req_h.checked_mul(2))
+    {
+        let mut best_double_lodpi: Option<(usize, u64)> = None;
         for (idx, c) in candidates.iter().enumerate() {
-            if c.is_hidpi()
-                && ((c.width == half_w && c.height == half_h)
-                    || (c.pixel_width == req_w && c.pixel_height == req_h))
+            if !c.is_hidpi()
+                && is_usable_macos_mode_dimensions(c)
+                && c.width == dbl_w
+                && c.height == dbl_h
             {
                 let px_bonus =
                     ((u64::from(c.pixel_width) * u64::from(c.pixel_height)) / 1024).min(5_000_000);
                 let hz_bonus = u64::from(c.refresh_rate_milli.clamp(30_000, 240_000));
                 let score = 20_000_000 + px_bonus + hz_bonus;
-                if best_half_hidpi.is_none_or(|(_, b)| score > b) {
-                    best_half_hidpi = Some((idx, score));
+                if best_double_lodpi.is_none_or(|(_, b)| score > b) {
+                    best_double_lodpi = Some((idx, score));
                 }
             }
         }
-        if let Some((idx, _)) = best_half_hidpi {
+        if let Some((idx, _)) = best_double_lodpi {
             return Some(idx);
         }
     }
 
-    // Conversely, when explicitly disabling HiDPI (`Some(false)`) and `(req_w, req_h)` only had a
-    // HiDPI mode (or no exact 1x mode), check if `(req_w * 2, req_h * 2)` exists as a native 1x mode
-    // before falling back to closest 1x fit:
+    // Best-fit search: strictly forbid `pass == 1` (`1x` fallback) when caller explicitly requested
+    // `hi_dpi_pref == Some(true)` so `1x`-only physical monitors report an explicit error instead of
+    // silently re-applying `1x`!
+    let max_passes: u8 = if hi_dpi_pref == Some(true) { 1 } else { 2 };
     let mut best_fit: Option<(usize, f64)> = None;
-    for pass in 0..2u8 {
+    for pass in 0..max_passes {
         for (idx, c) in candidates.iter().enumerate() {
-            if !(800..=3840).contains(&c.width) || !(600..=2400).contains(&c.height) {
+            if !is_usable_macos_mode_dimensions(c) {
                 continue;
             }
             if pass == 0 && strict_mode && c.is_hidpi() != want_hidpi {
@@ -869,8 +924,7 @@ pub fn list_monitor_display_modes(
                     continue;
                 }
                 if let Some(sp) = read_cg_mode_spec(m)
-                    && sp.width >= 800
-                    && sp.height >= 600
+                    && is_usable_macos_mode_dimensions(&sp)
                 {
                     let entry = mode_caps.entry((sp.width, sp.height)).or_insert((false, false));
                     if sp.is_hidpi() {
@@ -968,32 +1022,54 @@ pub fn set_monitor_display_resolution(
     }
 
     let cur_bounds = unsafe { CGDisplayBounds(did) };
-    let req_w = if width > 0 {
+    let cur_mode_spec = unsafe {
+        let cur_m = CGDisplayCopyDisplayMode(did);
+        if !cur_m.is_null() {
+            let sp = read_cg_mode_spec(cur_m);
+            CGDisplayModeRelease(cur_m);
+            sp
+        } else {
+            None
+        }
+    };
+    let mut req_w = if width > 0 {
         width
     } else {
-        (cur_bounds.size.width.round().max(800.0)) as u32
+        cur_mode_spec
+            .map(|s| s.width)
+            .unwrap_or_else(|| (cur_bounds.size.width.round().max(800.0)) as u32)
     };
-    let req_h = if height > 0 {
+    let mut req_h = if height > 0 {
         height
     } else {
-        (cur_bounds.size.height.round().max(600.0)) as u32
+        cur_mode_spec
+            .map(|s| s.height)
+            .unwrap_or_else(|| (cur_bounds.size.height.round().max(600.0)) as u32)
     };
 
     // Save exact original CGDisplayModeRef + Retina pixel/refresh/flag fingerprint before first
     // temporary switch on physical monitors (`!permanent`). When `permanent` is true, skip recording
     // rollback state and discard any prior temporary rollback entry once applied.
     let mut prefer_hidpi = false;
+    let mut newly_inserted_saved = false;
+    let mut saved_lodpi_dims: Option<(u32, u32)> = None;
     if !monitor.is_virtual
         && let Ok(mut guard) = saved_lock.lock()
     {
         if let Some(existing) = guard.get(&did) {
             prefer_hidpi = existing.spec.is_hidpi();
+            if !existing.spec.is_hidpi() {
+                saved_lodpi_dims = Some((existing.spec.width, existing.spec.height));
+            }
         } else {
             unsafe {
                 let cur_mode = CGDisplayCopyDisplayMode(did);
                 if !cur_mode.is_null() {
                     if let Some(spec) = read_cg_mode_spec(cur_mode) {
                         prefer_hidpi = spec.is_hidpi();
+                        if !spec.is_hidpi() {
+                            saved_lodpi_dims = Some((spec.width, spec.height));
+                        }
                         if !permanent {
                             guard.insert(
                                 did,
@@ -1002,6 +1078,7 @@ pub fn set_monitor_display_resolution(
                                     spec,
                                 },
                             );
+                            newly_inserted_saved = true;
                         } else {
                             CGDisplayModeRelease(cur_mode);
                         }
@@ -1011,6 +1088,39 @@ pub fn set_monitor_display_resolution(
                 }
             }
         }
+    }
+
+    let rollback_newly_saved = || {
+        if newly_inserted_saved
+            && let Ok(mut guard) = saved_lock.lock()
+            && let Some(removed) = guard.remove(&did)
+        {
+            unsafe {
+                CGDisplayModeRelease(removed.mode_ref as *const c_void);
+            }
+        }
+    };
+
+    // If disabling HiDPI (`Some(false)`) at the monitor's current `2x` HiDPI resolution (e.g. user
+    // started at `1920×1080 1x` or `2560×1440 1x`, toggled HiDPI ON -> `960×540 @ 1920×1080` or
+    // `1280×720 @ 2560×1440`, and now clicks HiDPI OFF passing `(960, 540)` or `(1280, 720)`),
+    // restore the saved original `1x` workspace resolution instead of dropping to `1280×720 1x`.
+    if hi_dpi == Some(false)
+        && let Some(cur_sp) = cur_mode_spec
+        && cur_sp.is_hidpi()
+        && req_w == cur_sp.width
+        && req_h == cur_sp.height
+        && cur_sp.pixel_width == cur_sp.width.saturating_mul(2)
+        && cur_sp.pixel_height == cur_sp.height.saturating_mul(2)
+        && let Some((saved_w, saved_h)) = saved_lodpi_dims
+        && ((saved_w, saved_h) == (cur_sp.pixel_width, cur_sp.pixel_height)
+            || (saved_w >= 1600
+                && saved_h >= 900
+                && ((cur_sp.width + 1)..=cur_sp.pixel_width).contains(&saved_w)
+                && ((cur_sp.height + 1)..=cur_sp.pixel_height).contains(&saved_h)))
+    {
+        req_w = saved_w;
+        req_h = saved_h;
     }
 
     // If this is a live `CGVirtualDisplay` and the user explicitly toggled HiDPI ON/OFF,
@@ -1033,6 +1143,7 @@ pub fn set_monitor_display_resolution(
     unsafe {
         let arr = kuku_macos_copy_all_display_modes(did);
         if arr.is_null() {
+            rollback_newly_saved();
             return Err("无法枚举 macOS 显示器分辨率列表".into());
         }
         let n = CFArrayGetCount(arr);
@@ -1045,7 +1156,7 @@ pub fn set_monitor_display_resolution(
                 continue;
             }
             if let Some(sp) = read_cg_mode_spec(m) {
-                if sp.is_hidpi() {
+                if sp.is_hidpi() && is_usable_macos_mode_dimensions(&sp) {
                     any_hidpi_available = true;
                 }
                 mode_ptrs.push(m);
@@ -1065,6 +1176,18 @@ pub fn set_monitor_display_resolution(
         let Some(best_idx) = select_best_target_mode_index(req_w, req_h, eff_pref, &mode_specs)
         else {
             CFRelease(arr);
+            rollback_newly_saved();
+            if hi_dpi == Some(true) && !any_hidpi_available {
+                return Err(
+                    "HIDPI_UNSUPPORTED: 当前物理显示器不支持原生 macOS HiDPI 高清缩放模式，可添加虚拟扩展屏开启高清 HiDPI"
+                        .into(),
+                );
+            }
+            if hi_dpi == Some(true) {
+                return Err(format!(
+                    "HIDPI_MODE_UNAVAILABLE: 当前显示器在 {req_w}×{req_h} 下无可用 HiDPI 缩放模式"
+                ));
+            }
             return Err(format!("当前显示器不支持 {req_w}×{req_h} 分辨率"));
         };
         chosen_spec = mode_specs[best_idx];
@@ -1074,6 +1197,7 @@ pub fn set_monitor_display_resolution(
         let apply_res = apply_cg_display_mode(did, retained, permanent && !monitor.is_virtual);
         CGDisplayModeRelease(retained);
         if let Err(rc) = apply_res {
+            rollback_newly_saved();
             return Err(format!("切换分辨率失败 (CGError {rc})"));
         }
         if permanent
@@ -2042,6 +2166,7 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
 
 struct MacEncodedAudioState {
     last_raw_seq: u32,
+    last_push_ms: u64,
     encoder: kuku_proto::ImaAdpcmStereoEncoder,
     ring: std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>,
 }
@@ -2053,11 +2178,13 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
     let lock = MAC_AUDIO_STATE.get_or_init(|| {
         std::sync::Mutex::new(MacEncodedAudioState {
             last_raw_seq: 0,
+            last_push_ms: 0,
             encoder: kuku_proto::ImaAdpcmStereoEncoder::new(24_000),
             ring: std::collections::VecDeque::with_capacity(32),
         })
     });
     let mut st = lock.lock().ok()?;
+    let now_ms = now_monotonic_ms();
     let mut pcm = [0i16; 960];
     for _ in 0..8 {
         let mut raw_seq = 0u32;
@@ -2074,6 +2201,7 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
         st.last_raw_seq = raw_seq;
         if let Some(pkt) = st.encoder.encode_frame(&pcm) {
             let enc_seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            st.last_push_ms = now_ms;
             while st.ring.len() >= 28 {
                 st.ring.pop_front();
             }
@@ -2084,6 +2212,10 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
         return None;
     }
     if after_seq == 0 {
+        if st.last_push_ms > 0 && now_ms.saturating_sub(st.last_push_ms) > 500 {
+            st.ring.clear();
+            return None;
+        }
         return st.ring.back().cloned();
     }
     st.ring
@@ -3057,6 +3189,14 @@ pub fn dispatch_input(
                     },
                 );
             }
+            NavActionCode::VolumeUp if !cfg!(test) => unsafe {
+                kuku_macos_post_media_key(0, 1);
+                kuku_macos_post_media_key(0, 0);
+            },
+            NavActionCode::VolumeDown if !cfg!(test) => unsafe {
+                kuku_macos_post_media_key(1, 1);
+                kuku_macos_post_media_key(1, 0);
+            },
             _ => {}
         },
         KrpInputPacket::Gamepad { .. } => {}
@@ -3205,7 +3345,16 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
     if !status.success() {
         return Err(format!("pbcopy exited with status {status}"));
     }
+    let seq = poll_clipboard_seq_probe();
+    super::stamp_clipboard_write_seq(seq, super::now_clipboard_epoch_ms());
     Ok(())
+}
+
+pub fn poll_clipboard_seq_probe() -> u64 {
+    if cfg!(test) {
+        return 0;
+    }
+    unsafe { kuku_macos_clipboard_change_count() }
 }
 
 pub fn supports_host_cursor_cloak() -> bool {
@@ -3265,6 +3414,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
     };
     let parsed: MacClipboardBundleJson = serde_json::from_str(&json_str)
         .map_err(|e| format!("MACOS_CLIPBOARD_PARSE_FAILED: {e}"))?;
+    let updated_at_ms = super::observe_clipboard_seq(parsed.seq);
+    let age_ms = super::clipboard_age_ms(updated_at_ms);
     let files = super::build_clipboard_file_entries(&parsed.paths, 64);
     if !files.is_empty() {
         return Ok(super::LocalClipboardBundle {
@@ -3272,6 +3423,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
             text: String::new(),
             files,
             seq: parsed.seq,
+            updated_at_ms,
+            age_ms,
         });
     }
     if !parsed.text.is_empty() {
@@ -3280,6 +3433,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
             text: parsed.text,
             files: Vec::new(),
             seq: parsed.seq,
+            updated_at_ms,
+            age_ms,
         });
     }
     Ok(super::LocalClipboardBundle {
@@ -3287,6 +3442,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         text: String::new(),
         files: Vec::new(),
         seq: parsed.seq,
+        updated_at_ms,
+        age_ms,
     })
 }
 
@@ -3313,7 +3470,10 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
     let mut seq = 0u64;
     let rc = unsafe { kuku_macos_write_clipboard_files(ptrs.as_ptr(), ptrs.len(), &mut seq) };
     match rc {
-        0 => Ok(seq),
+        0 => {
+            super::stamp_clipboard_write_seq(seq, super::now_clipboard_epoch_ms());
+            Ok(seq)
+        }
         -2 => Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into()),
         other => Err(format!("MACOS_CLIPBOARD_WRITE_FAILED: NSPasteboard error {other}")),
     }
@@ -3497,18 +3657,14 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
     if cfg!(test) {
         return super::LocalClipboardBundle {
             kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
+            ..Default::default()
         };
     }
     let ptr = unsafe { kuku_macos_read_active_drag_bundle_json() };
     if ptr.is_null() {
         return super::LocalClipboardBundle {
             kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
+            ..Default::default()
         };
     }
     let json_str = unsafe {
@@ -3520,25 +3676,22 @@ pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
     let Ok(parsed) = serde_json::from_str::<MacActiveDragJson>(&json_str) else {
         return super::LocalClipboardBundle {
             kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
-            seq: 0,
+            ..Default::default()
         };
     };
     let files = super::build_clipboard_file_entries(&parsed.paths, 64);
     if files.is_empty() {
         return super::LocalClipboardBundle {
             kind: "empty".into(),
-            text: String::new(),
-            files: Vec::new(),
             seq: parsed.seq,
+            ..Default::default()
         };
     }
     super::LocalClipboardBundle {
         kind: "files".into(),
-        text: String::new(),
         files,
         seq: parsed.seq,
+        ..Default::default()
     }
 }
 
@@ -4216,6 +4369,153 @@ mod macos_host_tests {
         assert!(!mons.is_empty());
         let snap = list_monitor_display_modes(&mons[0]).expect("enumerate macOS modes");
         assert!(!snap.modes.is_empty());
+    }
+
+    #[test]
+    fn macos_1080p_and_2k_hidpi_conversion_and_strict_1x_only_rejection() {
+        // Dimension usability gate: admits 1080p 2x (`960x540 @ 1920x1080`), 21:9 FHD 2x
+        // (`1280x540 @ 2560x1080`), `800x450 @ 1600x900`, and 5K 1x (`5120x2880`), while
+        // excluding sub-HD tiny modes and `< 800x600` 1x modes.
+        let fhd_hidpi = MacDisplayModeSpec {
+            width: 960,
+            height: 540,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            refresh_rate_milli: 60_000,
+            io_flags: 0x07,
+        };
+        let uw_fhd_hidpi = MacDisplayModeSpec {
+            width: 1280,
+            height: 540,
+            pixel_width: 2560,
+            pixel_height: 1080,
+            refresh_rate_milli: 60_000,
+            io_flags: 0x07,
+        };
+        let fhd_lodpi = MacDisplayModeSpec {
+            width: 1920,
+            height: 1080,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            refresh_rate_milli: 60_000,
+            io_flags: 0x07,
+        };
+        let sub_600_lodpi = MacDisplayModeSpec {
+            width: 960,
+            height: 540,
+            pixel_width: 960,
+            pixel_height: 540,
+            refresh_rate_milli: 60_000,
+            io_flags: 0x07,
+        };
+        let tiny_hidpi = MacDisplayModeSpec {
+            width: 640,
+            height: 360,
+            pixel_width: 1280,
+            pixel_height: 720,
+            refresh_rate_milli: 60_000,
+            io_flags: 0x07,
+        };
+        assert!(is_usable_macos_mode_dimensions(&fhd_hidpi));
+        assert!(is_usable_macos_mode_dimensions(&uw_fhd_hidpi));
+        assert!(is_usable_macos_mode_dimensions(&fhd_lodpi));
+        assert!(!is_usable_macos_mode_dimensions(&sub_600_lodpi));
+        assert!(!is_usable_macos_mode_dimensions(&tiny_hidpi));
+
+        // Test 1: Physical 1920x1080 monitor WITH `960x540 @ 1920x1080` 2x HiDPI mode:
+        // `(1920, 1080, Some(true))` converts to `960x540 @ 1920x1080` (`is_hidpi() == true`),
+        // and reverse `(960, 540, Some(false))` converts back to `1920x1080 @ 1x`.
+        let fhd_with_hidpi_modes = [
+            fhd_lodpi,
+            MacDisplayModeSpec {
+                width: 1600,
+                height: 900,
+                pixel_width: 1600,
+                pixel_height: 900,
+                refresh_rate_milli: 60_000,
+                io_flags: 0x07,
+            },
+            fhd_hidpi,
+        ];
+        let picked_fhd_hi =
+            select_best_target_mode_index(1920, 1080, Some(true), &fhd_with_hidpi_modes)
+                .expect("1080p 2x HiDPI mode");
+        assert_eq!(picked_fhd_hi, 2);
+        assert!(fhd_with_hidpi_modes[picked_fhd_hi].is_hidpi());
+        assert_eq!(
+            (
+                fhd_with_hidpi_modes[picked_fhd_hi].width,
+                fhd_with_hidpi_modes[picked_fhd_hi].height,
+            ),
+            (960, 540)
+        );
+        assert_eq!(
+            select_best_target_mode_index(960, 540, Some(false), &fhd_with_hidpi_modes),
+            Some(0)
+        );
+
+        // Test 2: Physical 2560x1440 2K monitor running at `1920x1080 @ 1x`:
+        // Both `(1920, 1080, Some(true))` and `(2560, 1440, Some(true))` select native-2K
+        // `1280x720 @ 2560x1440 2x` instead of dropping to `960x540 @ 1920x1080 2x`.
+        let qhd_modes = [
+            MacDisplayModeSpec {
+                width: 2560,
+                height: 1440,
+                pixel_width: 2560,
+                pixel_height: 1440,
+                refresh_rate_milli: 60_000,
+                io_flags: 0x07,
+            },
+            fhd_lodpi,
+            MacDisplayModeSpec {
+                width: 1280,
+                height: 720,
+                pixel_width: 2560,
+                pixel_height: 1440,
+                refresh_rate_milli: 60_000,
+                io_flags: 0x07,
+            },
+            fhd_hidpi,
+        ];
+        assert_eq!(
+            select_best_target_mode_index(1920, 1080, Some(true), &qhd_modes),
+            Some(2)
+        );
+        assert_eq!(
+            select_best_target_mode_index(2560, 1440, Some(true), &qhd_modes),
+            Some(2)
+        );
+        assert_eq!(
+            select_best_target_mode_index(1280, 720, Some(false), &qhd_modes),
+            Some(0)
+        );
+
+        // Test 3: Strict `1920x1080` `1x`-only monitor (ZERO HiDPI modes):
+        // `(1920, 1080, Some(true))` MUST return `None` (never silently fall back to `1x`),
+        // while `None` and `Some(false)` still select `1920x1080 @ 1x`.
+        let strict_1x_only_modes = [
+            fhd_lodpi,
+            MacDisplayModeSpec {
+                width: 1280,
+                height: 720,
+                pixel_width: 1280,
+                pixel_height: 720,
+                refresh_rate_milli: 60_000,
+                io_flags: 0x07,
+            },
+        ];
+        assert_eq!(
+            select_best_target_mode_index(1920, 1080, Some(true), &strict_1x_only_modes),
+            None
+        );
+        assert_eq!(
+            select_best_target_mode_index(1920, 1080, None, &strict_1x_only_modes),
+            Some(0)
+        );
+        assert_eq!(
+            select_best_target_mode_index(1920, 1080, Some(false), &strict_1x_only_modes),
+            Some(0)
+        );
     }
 
     #[test]

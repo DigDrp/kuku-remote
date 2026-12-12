@@ -34,9 +34,11 @@ const DIR_H2C: u8 = 1;
 const SYN_WIRE_LEN: usize = 28;
 const DATA_HDR_LEN: usize = 24;
 const FIN_WIRE_LEN: usize = 16;
-const MAX_SEG_PAYLOAD: usize = 1080;
-const MAX_INBOUND_SEG_PAYLOAD: usize = MAX_SEG_PAYLOAD * 2;
+const MAX_SEG_PAYLOAD: usize = 960;
+const MAX_INBOUND_SEG_PAYLOAD: usize = 1920; // >= 1080B legacy v0.1.8.0081 segments
 const MAX_IN_FLIGHT_SEGS: usize = 64;
+const MAX_BURST_SEGS_PER_STEP: usize = 16;
+const BURST_PACE_INTERVAL: Duration = Duration::from_millis(1);
 const MAX_TX_BUF_BYTES: usize = 512 * 1024;
 const MAX_RX_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OOO_SEGS: usize = 96;
@@ -437,17 +439,44 @@ fn spawn_stream_driver(
         let timer = tokio::time::sleep_until(next_timer_at);
         tokio::pin!(timer);
 
-        let send_raw = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
-            if is_connected_sock {
-                let _ = sock.try_send(bytes);
-            } else if let Ok(g) = peer_st.lock() {
-                let dst = *g;
-                drop(g);
-                if let Some(ref hook) = route_hook {
-                    hook(dst);
+        let send_raw_async = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
+            let sock_c = Arc::clone(&sock);
+            let dst_opt = if is_connected_sock {
+                None
+            } else {
+                peer_st.lock().ok().map(|g| *g)
+            };
+            if let (Some(dst), Some(hook)) = (dst_opt, &route_hook) {
+                hook(dst);
+            }
+            let owned_for_retry = if is_connected_sock {
+                match sock_c.try_send(bytes) {
+                    Ok(_) => None,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(bytes.to_vec()),
+                    Err(_) => None,
                 }
-                if sock.try_send_to(bytes, dst).is_err() {
-                    let _ = sock.try_send(bytes);
+            } else if let Some(dst) = dst_opt {
+                match sock_c.try_send_to(bytes, dst) {
+                    Ok(_) => None,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(bytes.to_vec()),
+                    Err(_) => match sock_c.try_send(bytes) {
+                        Ok(_) => None,
+                        Err(e2) if e2.kind() == io::ErrorKind::WouldBlock => Some(bytes.to_vec()),
+                        Err(_) => None,
+                    },
+                }
+            } else {
+                None
+            };
+            async move {
+                if let Some(pkt) = owned_for_retry {
+                    if is_connected_sock {
+                        let _ = sock_c.send(&pkt).await;
+                    } else if let Some(dst) = dst_opt
+                        && sock_c.send_to(&pkt, dst).await.is_err()
+                    {
+                        let _ = sock_c.send(&pkt).await;
+                    }
                 }
             }
         };
@@ -457,10 +486,12 @@ fn spawn_stream_driver(
                          snd_nxt_cur: u32,
                          unacked: &mut VecDeque<SentSeg>,
                          rcv_nxt: u32,
-                         ooo: &BTreeMap<u32, Vec<u8>>| {
+                         ooo: &BTreeMap<u32, Vec<u8>>|
+         -> Vec<Vec<u8>> {
+            let mut fast_rtx = Vec::new();
             // Reject bogus future ACKs beyond `snd_nxt_cur` in RFC 1982 serial space.
             if !seq_le(ack, snd_nxt_cur) {
-                return;
+                return fast_rtx;
             }
             while let Some(front) = unacked.front() {
                 if seq_lt(front.seq, ack) {
@@ -497,59 +528,100 @@ fn spawn_stream_driver(
                                 compute_sack_bits(rcv_nxt, ooo),
                                 &seg.payload,
                             );
-                            send_raw(&dgram, &peer_state);
+                            fast_rtx.push(dgram);
                             seg.last_sent_at = now;
                             seg.sacked_after_count = 0;
                         }
                     }
                 }
             }
+            fast_rtx
         };
 
         let mut fail_reason: Option<String> = None;
+        let mut next_burst_allowed_at: Option<Instant> = None;
         loop {
-            // 1. Drain outbound write buffer into MTU-safe segments within window
+            // 1. Drain outbound write buffer into 1280-PMTU-safe 960B segments within window,
+            //    pacing every 16 segments by 1ms when more segments remain queued so a 64-segment
+            //    window never blasts out back-to-back in a single tight syscall burst.
+            let can_send_burst_now =
+                next_burst_allowed_at.is_none_or(|deadline| Instant::now() >= deadline);
+            let mut batch_dgrams: Vec<Vec<u8>> = Vec::new();
+            let mut fin_dgram: Option<[u8; FIN_WIRE_LEN]> = None;
+            let mut should_break_closed = false;
+            let mut more_tx_window_queued = false;
             {
                 let mut woke_writer = false;
+                let mut sent_in_step = 0usize;
                 if let Ok(mut g) = io.lock() {
-                    while unacked.len() < MAX_IN_FLIGHT_SEGS && !g.tx_buf.is_empty() {
-                        let take_n = g.tx_buf.len().min(MAX_SEG_PAYLOAD);
-                        let payload: Vec<u8> = g.tx_buf.drain(..take_n).collect();
-                        woke_writer = true;
-                        let seq = snd_nxt;
-                        snd_nxt = snd_nxt.wrapping_add(1);
-                        let now = Instant::now();
-                        let sack = compute_sack_bits(rcv_nxt, &ooo);
-                        let dgram = encode_data_packet(outbound_dir, conn_id, seq, rcv_nxt, sack, &payload);
-                        send_raw(&dgram, &peer_state);
-                        last_tx_at = now;
-                        dirty_ack = false;
-                        unacked.push_back(SentSeg {
-                            seq,
-                            payload,
-                            first_sent_at: now,
-                            last_sent_at: now,
-                            retries: 0,
-                            sacked: false,
-                            sacked_after_count: 0,
-                        });
+                    if can_send_burst_now {
+                        while sent_in_step < MAX_BURST_SEGS_PER_STEP
+                            && unacked.len() < MAX_IN_FLIGHT_SEGS
+                            && !g.tx_buf.is_empty()
+                        {
+                            let take_n = g.tx_buf.len().min(MAX_SEG_PAYLOAD);
+                            let payload: Vec<u8> = g.tx_buf.drain(..take_n).collect();
+                            woke_writer = true;
+                            sent_in_step += 1;
+                            let seq = snd_nxt;
+                            snd_nxt = snd_nxt.wrapping_add(1);
+                            let now = Instant::now();
+                            let sack = compute_sack_bits(rcv_nxt, &ooo);
+                            let dgram = encode_data_packet(
+                                outbound_dir,
+                                conn_id,
+                                seq,
+                                rcv_nxt,
+                                sack,
+                                &payload,
+                            );
+                            batch_dgrams.push(dgram);
+                            last_tx_at = now;
+                            dirty_ack = false;
+                            unacked.push_back(SentSeg {
+                                seq,
+                                payload,
+                                first_sent_at: now,
+                                last_sent_at: now,
+                                retries: 0,
+                                sacked: false,
+                                sacked_after_count: 0,
+                            });
+                        }
+                        more_tx_window_queued =
+                            unacked.len() < MAX_IN_FLIGHT_SEGS && !g.tx_buf.is_empty();
                     }
                     if woke_writer
-                        && let Some(w) = g.write_waker.take() {
-                            w.wake();
-                        }
+                        && let Some(w) = g.write_waker.take()
+                    {
+                        w.wake();
+                    }
                     if g.local_fin && g.tx_buf.is_empty() && unacked.is_empty() && !fin_sent {
                         fin_sent = true;
-                        let fin_pkt = encode_fin_packet(outbound_dir, conn_id, snd_nxt);
-                        send_raw(&fin_pkt, &peer_state);
+                        fin_dgram = Some(encode_fin_packet(outbound_dir, conn_id, snd_nxt));
                     }
                     if g.closed && g.tx_buf.is_empty() {
                         if !fin_sent {
-                            let fin_pkt = encode_fin_packet(outbound_dir, conn_id, snd_nxt);
-                            send_raw(&fin_pkt, &peer_state);
+                            fin_dgram = Some(encode_fin_packet(outbound_dir, conn_id, snd_nxt));
                         }
-                        break;
+                        should_break_closed = true;
                     }
+                }
+            }
+            for dgram in &batch_dgrams {
+                send_raw_async(dgram, &peer_state).await;
+            }
+            if let Some(ref fin_pkt) = fin_dgram {
+                send_raw_async(fin_pkt, &peer_state).await;
+            }
+            if should_break_closed {
+                break;
+            }
+            if can_send_burst_now {
+                if batch_dgrams.len() >= MAX_BURST_SEGS_PER_STEP && more_tx_window_queued {
+                    next_burst_allowed_at = Some(Instant::now() + BURST_PACE_INTERVAL);
+                } else {
+                    next_burst_allowed_at = None;
                 }
             }
 
@@ -557,7 +629,7 @@ fn spawn_stream_driver(
                 dirty_ack = false;
                 let sack = compute_sack_bits(rcv_nxt, &ooo);
                 let ack_pkt = encode_ack_packet(outbound_dir, conn_id, snd_nxt, rcv_nxt, sack);
-                send_raw(&ack_pkt, &peer_state);
+                send_raw_async(&ack_pkt, &peer_state).await;
                 last_tx_at = Instant::now();
             }
 
@@ -577,6 +649,7 @@ fn spawn_stream_driver(
                 // Retransmit un-SACKed segments past adaptive RTO (`32ms * 2^retries`, capped at 360ms)
                 let mut aborted = false;
                 let sack = compute_sack_bits(rcv_nxt, &ooo);
+                let mut rto_dgrams: Vec<Vec<u8>> = Vec::new();
                 for seg in &mut unacked {
                     if seg.sacked {
                         continue;
@@ -598,11 +671,17 @@ fn spawn_stream_driver(
                             sack,
                             &seg.payload,
                         );
-                        send_raw(&dgram, &peer_state);
+                        rto_dgrams.push(dgram);
                         seg.last_sent_at = now;
                         seg.retries = seg.retries.saturating_add(1);
                         last_tx_at = now;
+                        if rto_dgrams.len() >= MAX_BURST_SEGS_PER_STEP {
+                            break;
+                        }
                     }
+                }
+                for dgram in &rto_dgrams {
+                    send_raw_async(dgram, &peer_state).await;
                 }
                 if aborted {
                     fail_reason = Some("UDP reliable stream retransmit limit exceeded".into());
@@ -611,7 +690,7 @@ fn spawn_stream_driver(
                 // Keep NAT pinhole warm every 8s when idle
                 if now.saturating_duration_since(last_tx_at) >= Duration::from_secs(8) {
                     let ka = encode_ack_packet(outbound_dir, conn_id, snd_nxt, rcv_nxt, sack);
-                    send_raw(&ka, &peer_state);
+                    send_raw_async(&ka, &peer_state).await;
                     last_tx_at = now;
                 }
                 let period = if needs_fast_tick {
@@ -634,6 +713,15 @@ fn spawn_stream_driver(
                 timer.as_mut().reset(next_timer_at);
             }
 
+            let burst_pace_rem = next_burst_allowed_at.and_then(|deadline| {
+                let now = Instant::now();
+                (deadline > now).then(|| deadline.saturating_duration_since(now))
+            });
+            if burst_pace_rem.is_none() && next_burst_allowed_at.is_some() {
+                next_burst_allowed_at = None;
+                continue;
+            }
+
             tokio::select! {
                 biased;
                 ev_opt = pkt_rx.recv() => {
@@ -648,10 +736,16 @@ fn spawn_stream_driver(
                             {
                                 *p = src_peer;
                             }
-                            apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
+                            let rtx = apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
+                            for dgram in &rtx {
+                                send_raw_async(dgram, &peer_state).await;
+                            }
                         }
                         InboundSegEvent::Data { seq, ack, sack_bits, payload } => {
-                            apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
+                            let rtx = apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
+                            for dgram in &rtx {
+                                send_raw_async(dgram, &peer_state).await;
+                            }
                             dirty_ack = true;
                             if seq == rcv_nxt {
                                 if !is_connected_sock
@@ -707,7 +801,10 @@ fn spawn_stream_driver(
                         }
                     }
                 }
-                _ = driver_wake.notified() => {}
+                _ = driver_wake.notified(), if burst_pace_rem.is_none() => {}
+                _ = tokio::time::sleep(burst_pace_rem.unwrap_or(BURST_PACE_INTERVAL)), if burst_pace_rem.is_some() => {
+                    next_burst_allowed_at = None;
+                }
                 _ = &mut timer => {
                     timer_fired = true;
                 }
@@ -1374,5 +1471,29 @@ mod tests {
         drop(c_stream_b);
         drop(h_stream_b);
         rx_task_b.abort();
+    }
+
+    #[test]
+    fn outbound_960_seg_is_1280_pmtu_safe_and_inbound_accepts_legacy_1080_segments() {
+        assert_eq!(MAX_SEG_PAYLOAD, 960);
+        assert_eq!(DATA_HDR_LEN + MAX_SEG_PAYLOAD, 984);
+        const { assert!(MAX_INBOUND_SEG_PAYLOAD >= 1080) };
+
+        let legacy_1080 = vec![0x5Au8; 1080];
+        let pkt = encode_data_packet(DIR_H2C, 0x1122_3344_5566_7788, 7, 3, 0b101, &legacy_1080);
+        match parse_inbound_seg_event(&pkt, DIR_H2C, 0x1122_3344_5566_7788) {
+            Some(InboundSegEvent::Data {
+                seq,
+                ack,
+                sack_bits,
+                payload,
+            }) => {
+                assert_eq!(seq, 7);
+                assert_eq!(ack, 3);
+                assert_eq!(sack_bits, 0b101);
+                assert_eq!(payload.len(), 1080);
+            }
+            other => panic!("expected legacy 1080B Data segment to parse, got {other:?}"),
+        }
     }
 }

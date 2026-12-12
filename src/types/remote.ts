@@ -104,6 +104,7 @@ export interface RemoteSessionLiveMeta {
   quality_tier?: number;
   session_state?: "connected" | "degraded" | "still" | string;
   targets_hash?: number;
+  latest_frame_seq?: number;
 }
 export type RemoteNodeKind =
   | "kuku_vm_instance"
@@ -113,7 +114,8 @@ export type RemoteNodeKind =
   | "linux_desktop"
   | "linux_server"
   | "harmony_os_mobile"
-  | "harmony_os_desktop";
+  | "harmony_os_desktop"
+  | "unknown";
 
 export interface EntitlementPolicy {
   plan_id: string;
@@ -330,6 +332,8 @@ export interface LocalClipboardBundle {
   text: string;
   files: LocalClipboardFileItem[];
   seq: number;
+  updatedAtMs?: number;
+  ageMs?: number | null;
 }
 
 export interface RemoteClipboardFileItem {
@@ -344,6 +348,8 @@ export interface RemoteClipboardBundle {
   text: string;
   files: RemoteClipboardFileItem[];
   seq: number;
+  updatedAtMs?: number;
+  ageMs?: number | null;
 }
 
 export interface RemoteClipboardSyncedFiles {

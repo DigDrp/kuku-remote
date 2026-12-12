@@ -74,6 +74,9 @@ static uint32_t gIosHintStopReq = 0u;
 
 static os_unfair_lock gIosClipboardLock = OS_UNFAIR_LOCK_INIT;
 static NSInteger gLastPasteboardChangeCount = -1;
+static NSInteger gObservedPasteboardChangeCount = -1;
+static uint64_t gObservedPasteboardUpdatedAtMs = 0;
+static BOOL gIosPasteboardObserversInstalled = NO;
 static char *gCachedClipboardUtf8 = NULL;
 
 static int gDesiredKeepScreenAwake = 0;
@@ -1411,8 +1414,117 @@ char *kuku_ios_get_device_name(void) {
     return out;
 }
 
+static uint64_t kuku_ios_now_ms(void) {
+    return (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+}
+
+static void kuku_ios_observe_pasteboard_metadata_on_main(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app && app.applicationState != UIApplicationStateActive) {
+        return;
+    }
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    if (!pb) return;
+    NSInteger cc = pb.changeCount;
+    os_unfair_lock_lock(&gIosClipboardLock);
+    if (gObservedPasteboardChangeCount < 0) {
+        gObservedPasteboardChangeCount = cc;
+        gObservedPasteboardUpdatedAtMs = 0;
+    } else if (cc != gObservedPasteboardChangeCount) {
+        gObservedPasteboardChangeCount = cc;
+        gObservedPasteboardUpdatedAtMs = kuku_ios_now_ms();
+    }
+    os_unfair_lock_unlock(&gIosClipboardLock);
+}
+
+void kuku_ios_init_clipboard_observer(void) {
+    kuku_run_on_main_async(^{
+        if (gIosPasteboardObserversInstalled) {
+            kuku_ios_observe_pasteboard_metadata_on_main();
+            return;
+        }
+        gIosPasteboardObserversInstalled = YES;
+        kuku_ios_observe_pasteboard_metadata_on_main();
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIPasteboardChangedNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        kuku_ios_observe_pasteboard_metadata_on_main();
+                    }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        kuku_ios_observe_pasteboard_metadata_on_main();
+                    }];
+    });
+}
+
+void kuku_ios_get_clipboard_meta(
+    uint64_t *out_seq,
+    uint64_t *out_updated_at_ms,
+    int *out_has_strings,
+    int *out_is_cached
+) {
+    if (out_seq) *out_seq = 0;
+    if (out_updated_at_ms) *out_updated_at_ms = 0;
+    if (out_has_strings) *out_has_strings = 0;
+    if (out_is_cached) *out_is_cached = 0;
+
+    __block uint64_t seq = 0;
+    __block uint64_t updatedAtMs = 0;
+    __block int hasStrings = 0;
+    __block int isCached = 0;
+
+    BOOL ran = kuku_run_on_main_bounded(600, ^{
+        UIApplication *app = [UIApplication sharedApplication];
+        if (app && app.applicationState != UIApplicationStateActive) {
+            os_unfair_lock_lock(&gIosClipboardLock);
+            seq = (gObservedPasteboardChangeCount > 0) ? (uint64_t)gObservedPasteboardChangeCount : 0;
+            updatedAtMs = gObservedPasteboardUpdatedAtMs;
+            hasStrings = (gCachedClipboardUtf8 != NULL) ? 1 : 0;
+            isCached = (gCachedClipboardUtf8 != NULL) ? 1 : 0;
+            os_unfair_lock_unlock(&gIosClipboardLock);
+            return;
+        }
+        kuku_ios_observe_pasteboard_metadata_on_main();
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        if (!pb) return;
+        NSInteger cc = pb.changeCount;
+        BOOL hs = pb.hasStrings;
+        os_unfair_lock_lock(&gIosClipboardLock);
+        seq = (cc > 0) ? (uint64_t)cc : 0;
+        updatedAtMs = gObservedPasteboardUpdatedAtMs;
+        hasStrings = hs ? 1 : 0;
+        isCached = (cc == gLastPasteboardChangeCount) ? 1 : 0;
+        os_unfair_lock_unlock(&gIosClipboardLock);
+    });
+
+    if (!ran) {
+        os_unfair_lock_lock(&gIosClipboardLock);
+        seq = (gObservedPasteboardChangeCount > 0) ? (uint64_t)gObservedPasteboardChangeCount : 0;
+        updatedAtMs = gObservedPasteboardUpdatedAtMs;
+        hasStrings = (gCachedClipboardUtf8 != NULL) ? 1 : 0;
+        isCached = (gCachedClipboardUtf8 != NULL) ? 1 : 0;
+        os_unfair_lock_unlock(&gIosClipboardLock);
+    }
+
+    if (out_seq) *out_seq = seq;
+    if (out_updated_at_ms) *out_updated_at_ms = updatedAtMs;
+    if (out_has_strings) *out_has_strings = hasStrings;
+    if (out_is_cached) *out_is_cached = isCached;
+}
+
 static void kuku_ios_update_cached_clipboard_locked(NSInteger changeCount, const char *utf8_or_null) {
     gLastPasteboardChangeCount = changeCount;
+    if (gObservedPasteboardChangeCount < 0) {
+        gObservedPasteboardChangeCount = changeCount;
+        gObservedPasteboardUpdatedAtMs = 0;
+    } else if (changeCount != gObservedPasteboardChangeCount) {
+        gObservedPasteboardChangeCount = changeCount;
+        gObservedPasteboardUpdatedAtMs = kuku_ios_now_ms();
+    }
     if (gCachedClipboardUtf8) {
         free(gCachedClipboardUtf8);
         gCachedClipboardUtf8 = NULL;
@@ -1510,6 +1622,8 @@ int kuku_ios_set_clipboard(const char *utf8) {
             NSInteger newCc = pb.changeCount;
             os_unfair_lock_lock(&gIosClipboardLock);
             gLastPasteboardChangeCount = newCc;
+            gObservedPasteboardChangeCount = newCc;
+            gObservedPasteboardUpdatedAtMs = kuku_ios_now_ms();
             os_unfair_lock_unlock(&gIosClipboardLock);
         }
     };

@@ -63,6 +63,7 @@ export class OhosShellBridge {
   private inForeground: boolean = true;
   private windowModeTag: string = 'fullscreen';
   private insetsVp: SafeAreaInsetsVp = { top: 0, bottom: 0, left: 0, right: 0 };
+  private pasteboardListenerAttached: boolean = false;
   private metricsListener: ((insets: SafeAreaInsetsVp, windowMode: string) => void) | null = null;
   private lifecycleListener: ((foreground: boolean, screenShareActive: boolean) => void) | null =
     null;
@@ -76,6 +77,17 @@ export class OhosShellBridge {
 
   attachMainWindow(win: window.Window, formFactor: HarmonyDeviceFormFactor): void {
     this.mainWin = win;
+    if (!this.pasteboardListenerAttached) {
+      this.pasteboardListenerAttached = true;
+      try {
+        pasteboard.getSystemPasteboard().on('update', () => {
+          void kukuCore.invoke(
+            'note_local_clipboard_updated',
+            JSON.stringify({ updatedAtMs: Date.now() })
+          );
+        });
+      } catch (_) {}
+    }
 
     if (formFactor === '2in1') {
       this.windowModeTag = 'pc_freeform';

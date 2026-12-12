@@ -3446,7 +3446,8 @@ canvas[data-crisp-webkit="1"] {
 
 .kr-pro-display-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  width: 100%;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   gap: 12px;
 }
 
@@ -3495,11 +3496,18 @@ canvas[data-crisp-webkit="1"] {
 }
 
 .kr-pro-assist-grid {
+  width: 100%;
+  max-width: 1340px;
+  margin: 0 auto;
   padding: 20px 24px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 18px;
   align-items: start;
+}
+
+.kr-pro-assist-grid > * {
+  min-width: 0;
 }
 
 .kr-pro-card {
@@ -5911,9 +5919,10 @@ canvas[data-crisp-webkit="1"] {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  width: 100%;
   max-width: 1340px;
   margin: 0 auto;
-  padding-bottom: 12px;
+  padding: 20px 24px 28px;
 }
 
 .kr-bento-card {
@@ -6248,6 +6257,7 @@ canvas[data-crisp-webkit="1"] {
 .kr-bento-display-body {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 14px;
 }
 
@@ -6352,12 +6362,28 @@ canvas[data-crisp-webkit="1"] {
 /* Device Management Table & Toolbox Cards */
 .kr-wb-mgr-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  width: 100%;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 
 .kr-wb-toolbox-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  width: 100%;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   gap: 14px;
+  align-items: stretch;
+}
+
+.kr-settings-toggle-grid {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+
+.kr-settings-toggle-grid > * {
+  min-width: 0;
 }

@@ -388,6 +388,8 @@ pub struct OhosAgentHostBackend {
     identity_epoch: AtomicU64,
     identity_notify: Arc<Notify>,
     clipboard: RwLock<String>,
+    clipboard_seq: AtomicU64,
+    clipboard_updated_at_ms: AtomicU64,
     input_injector: RwLock<Option<OhosInputInjectFn>>,
     keyframe_requester: RwLock<Option<OhosRequestKeyframeFn>>,
     events: Arc<OhosEventSink>,
@@ -533,6 +535,8 @@ impl OhosAgentHostBackend {
             identity_epoch: AtomicU64::new(0),
             identity_notify: Arc::new(Notify::new()),
             clipboard: RwLock::new(String::new()),
+            clipboard_seq: AtomicU64::new(0),
+            clipboard_updated_at_ms: AtomicU64::new(0),
             input_injector: RwLock::new(None),
             keyframe_requester: RwLock::new(None),
             events,
@@ -643,9 +647,41 @@ impl OhosAgentHostBackend {
     }
 
     pub fn sync_local_clipboard(&self, text: &str) {
-        if let Ok(mut g) = self.clipboard.write() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let changed = if let Ok(mut g) = self.clipboard.write() {
+            let diff = *g != text;
             *g = text.to_owned();
+            diff
+        } else {
+            false
+        };
+        if changed {
+            self.clipboard_seq.fetch_add(1, Ordering::SeqCst);
+            self.clipboard_updated_at_ms.store(now_ms, Ordering::SeqCst);
         }
+    }
+
+    pub fn note_local_clipboard_updated(&self, updated_at_ms: u64) {
+        let ts = if updated_at_ms > 0 {
+            updated_at_ms
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        self.clipboard_seq.fetch_add(1, Ordering::SeqCst);
+        self.clipboard_updated_at_ms.store(ts, Ordering::SeqCst);
+    }
+
+    pub fn read_local_clipboard_snapshot(&self) -> (String, u64, u64) {
+        let txt = self.read_local_clipboard();
+        let seq = self.clipboard_seq.load(Ordering::SeqCst);
+        let updated_at_ms = self.clipboard_updated_at_ms.load(Ordering::SeqCst);
+        (txt, seq, updated_at_ms)
     }
 
     pub fn read_local_clipboard(&self) -> String {
@@ -1717,6 +1753,14 @@ impl RemoteHostBackend for OhosAgentHostBackend {
             json!({ "action": "clipboard_write", "text": text }),
         );
         Ok(())
+    }
+
+    fn get_clipboard_bundle_with_meta(
+        &self,
+        _target_id: &str,
+    ) -> Option<(Option<String>, Vec<kuku_proto::ClipboardFileItem>, u64, u64)> {
+        let (txt, seq, updated_at_ms) = self.read_local_clipboard_snapshot();
+        Some((Some(txt), Vec::new(), seq, updated_at_ms))
     }
 
     fn has_native_h264_ring(&self, _target_id: &str) -> bool {

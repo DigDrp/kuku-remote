@@ -8,6 +8,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -94,18 +95,12 @@ typedef struct {
     size_t _h264Count;
     uint32_t _h264Seq;
     uint32_t _highestTakenSeq;
-
-    // Virtual pre-mute digital system audio mix tap (`SCStreamOutputTypeAudio` @ 48kHz -> 24kHz stereo PCM16)
-    dispatch_queue_t _audioQueue;
-    int16_t _audioAccum[KUKU_AUDIO_PCM_LEN];
-    size_t _audioAccumFrames;
 }
 - (void)clearH264RingLocked;
 - (void)copyPixelBufferToRgbaCache:(CVPixelBufferRef)imageBuf;
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
 - (BOOL)encodePixelBuffer:(CVPixelBufferRef)imageBuf forceKey:(BOOL)forceKey wantHevc:(BOOL)wantHevc targetFps:(uint32_t)targetFps desiredBps:(uint32_t)desiredBps;
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream;
-- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer;
 - (void)teardownVtSession;
 @end
 
@@ -215,12 +210,13 @@ static SCStreamConfiguration *kuku_build_scstream_config(
         cfg.captureResolution = SCCaptureResolutionBest;
 #pragma clang diagnostic pop
     }
-    // Virtual pre-mute system audio capture (macOS 13.0+; gracefully skipped on macOS 12.3–12.7 Monterey Intel/M1 Macs)
+    // Keep video SCStream instances strictly video-only (`capturesAudio = NO`) so frequent dynamic
+    // `[SCStream updateConfiguration:]` / `[SCStream updateContentFilter:]` calls (adaptive FPS,
+    // resolution scaling, input wakeups, cursor toggles, and multi-monitor switches) NEVER tear down
+    // or silence ScreenCaptureKit's internal CoreAudio process tap. System audio runs on its own
+    // dedicated, never-reconfigured `KukuMacDedicatedAudioCapture` stream.
     if (@available(macOS 13.0, *)) {
-        cfg.capturesAudio = YES;
-        cfg.sampleRate = 48000;
-        cfg.channelCount = 2;
-        cfg.excludesCurrentProcessAudio = YES;
+        cfg.capturesAudio = NO;
     }
     cfg.queueDepth = 5;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps >= 10 ? fps : 60));
@@ -422,13 +418,17 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
 }
 
 static atomic_bool g_shows_cursor = false;
-static atomic_uint g_audio_owner_display_id = 0;
+static _Atomic uint64_t g_last_audio_poll_ns = 0;
 static os_unfair_lock gAudioRingLock = OS_UNFAIR_LOCK_INIT;
 static int16_t gAudioRing[KUKU_AUDIO_PCM_RING_CAP][KUKU_AUDIO_PCM_LEN];
 static uint32_t gAudioRingSeq[KUKU_AUDIO_PCM_RING_CAP];
 static size_t gAudioHead = 0;
 static size_t gAudioCount = 0;
 static uint32_t gAudioSeq = 0;
+
+static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId);
+static void kuku_stop_dedicated_audio_capture(BOOL waitSync);
+static void kuku_maybe_reap_idle_dedicated_audio(uint64_t nowNs);
 
 static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrAgeNs);
 static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *cap);
@@ -471,8 +471,6 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         );
         _lifecycleQueue = dispatch_queue_create("com.kukuvm.remote.sclifecycle", DISPATCH_QUEUE_SERIAL);
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", hiAttr);
-        _audioQueue = dispatch_queue_create("com.kukuvm.remote.scaudio", hiAttr);
-        _audioAccumFrames = 0;
         _vtSession = NULL;
         _vtWidth = 0;
         _vtHeight = 0;
@@ -875,121 +873,6 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     }
 }
 
-- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    uint32_t ownerDid = atomic_load_explicit(&g_audio_owner_display_id, memory_order_relaxed);
-    if (ownerDid != 0 && ownerDid != _displayId) {
-        return;
-    }
-    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-    if (!fmt) return;
-    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-    if (!asbd || asbd->mChannelsPerFrame == 0) return;
-
-    CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
-    if (numFrames <= 0 || numFrames > 16384) return;
-
-    uint8_t ablStorage[sizeof(AudioBufferList) + 8 * sizeof(AudioBuffer)];
-    memset(ablStorage, 0, sizeof(ablStorage));
-    CMBlockBufferRef blockBuf = NULL;
-    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-        sampleBuffer,
-        NULL,
-        (AudioBufferList *)ablStorage,
-        sizeof(ablStorage),
-        NULL,
-        NULL,
-        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-        &blockBuf
-    );
-    if (st != noErr) {
-        if (blockBuf) CFRelease(blockBuf);
-        return;
-    }
-
-    AudioBufferList *abl = (AudioBufferList *)ablStorage;
-    BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
-    BOOL nonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-    uint32_t ch = asbd->mChannelsPerFrame;
-    double srcRate = asbd->mSampleRate > 1000.0 ? asbd->mSampleRate : 48000.0;
-    size_t step = (srcRate >= 40000.0) ? 2 : 1;
-
-    if (abl->mNumberBuffers == 0 || !abl->mBuffers[0].mData) {
-        if (blockBuf) CFRelease(blockBuf);
-        return;
-    }
-
-    for (size_t i = 0; i + (step - 1) < (size_t)numFrames; i += step) {
-        float lSum = 0.0f;
-        float rSum = 0.0f;
-        for (size_t k = 0; k < step; k++) {
-            size_t idx = i + k;
-            float lVal = 0.0f;
-            float rVal = 0.0f;
-            if (isFloat && asbd->mBitsPerChannel == 32) {
-                if (nonInterleaved) {
-                    const float *bL = (const float *)abl->mBuffers[0].mData;
-                    const float *bR = (abl->mNumberBuffers > 1 && abl->mBuffers[1].mData)
-                        ? (const float *)abl->mBuffers[1].mData
-                        : bL;
-                    lVal = bL[idx];
-                    rVal = bR[idx];
-                } else {
-                    const float *inter = (const float *)abl->mBuffers[0].mData;
-                    lVal = inter[idx * ch];
-                    rVal = ch > 1 ? inter[idx * ch + 1] : lVal;
-                }
-            } else if (!isFloat && asbd->mBitsPerChannel == 16) {
-                if (nonInterleaved) {
-                    const int16_t *bL = (const int16_t *)abl->mBuffers[0].mData;
-                    const int16_t *bR = (abl->mNumberBuffers > 1 && abl->mBuffers[1].mData)
-                        ? (const int16_t *)abl->mBuffers[1].mData
-                        : bL;
-                    lVal = (float)bL[idx] / 32768.0f;
-                    rVal = (float)bR[idx] / 32768.0f;
-                } else {
-                    const int16_t *inter = (const int16_t *)abl->mBuffers[0].mData;
-                    lVal = (float)inter[idx * ch] / 32768.0f;
-                    rVal = ch > 1 ? ((float)inter[idx * ch + 1] / 32768.0f) : lVal;
-                }
-            }
-            lSum += lVal;
-            rSum += rVal;
-        }
-        float lAvg = (lSum / (float)step) * 32767.0f;
-        float rAvg = (rSum / (float)step) * 32767.0f;
-        if (lAvg > 32767.0f) lAvg = 32767.0f;
-        if (lAvg < -32768.0f) lAvg = -32768.0f;
-        if (rAvg > 32767.0f) rAvg = 32767.0f;
-        if (rAvg < -32768.0f) rAvg = -32768.0f;
-
-        _audioAccum[_audioAccumFrames * 2] = (int16_t)lAvg;
-        _audioAccum[_audioAccumFrames * 2 + 1] = (int16_t)rAvg;
-        _audioAccumFrames += 1;
-
-        if (_audioAccumFrames >= KUKU_AUDIO_FRAME_SAMPLES) {
-            os_unfair_lock_lock(&gAudioRingLock);
-            gAudioSeq += 1;
-            if (gAudioSeq == 0) gAudioSeq = 1;
-            size_t slotIdx;
-            if (gAudioCount < KUKU_AUDIO_PCM_RING_CAP) {
-                slotIdx = (gAudioHead + gAudioCount) % KUKU_AUDIO_PCM_RING_CAP;
-                gAudioCount += 1;
-            } else {
-                slotIdx = gAudioHead;
-                gAudioHead = (gAudioHead + 1) % KUKU_AUDIO_PCM_RING_CAP;
-            }
-            memcpy(gAudioRing[slotIdx], _audioAccum, sizeof(_audioAccum));
-            gAudioRingSeq[slotIdx] = gAudioSeq;
-            os_unfair_lock_unlock(&gAudioRingLock);
-            _audioAccumFrames = 0;
-        }
-    }
-
-    if (blockBuf) {
-        CFRelease(blockBuf);
-    }
-}
-
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream {
     if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
@@ -1149,17 +1032,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
-    if (@available(macOS 13.0, *)) {
-        if (type == SCStreamOutputTypeAudio) {
-            os_unfair_lock_lock(&_lock);
-            BOOL validStream = (_active && stream == _stream);
-            os_unfair_lock_unlock(&_lock);
-            if (validStream) {
-                [self handleAudioSampleBuffer:sampleBuffer];
-            }
-            return;
-        }
-    }
     if (type != SCStreamOutputTypeScreen) {
         return;
     }
@@ -1168,7 +1040,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)error;
-    uint32_t stoppedDid = 0;
     os_unfair_lock_lock(&_lock);
     // Only mark inactive if the stopped stream is STILL the current `_stream`!
     // Prevents an async teardown callback of a stopped stream from poisoning a newly restarted stream!
@@ -1177,16 +1048,447 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         _stream = nil;
         _activeFilter = nil;
         _excludedWindowIds = nil;
-        stoppedDid = _displayId;
     }
     os_unfair_lock_unlock(&_lock);
-    if (stoppedDid != 0) {
-        uint32_t expected = stoppedDid;
-        atomic_compare_exchange_strong_explicit(&g_audio_owner_display_id, &expected, 0u, memory_order_acq_rel, memory_order_relaxed);
-    }
 }
 
 @end
+
+// ============================================================================
+// Dedicated Never-Reconfigured Pre-Mute System Audio Stream (`macOS 13.0+`)
+// ============================================================================
+// Running `SCStreamOutputTypeAudio` on its own lightweight `SCStream` (with NO
+// `SCStreamOutputTypeScreen` attached and ZERO `updateConfiguration:` /
+// `updateContentFilter:` calls) guarantees pre-mute digital system audio never
+// drops out across resolution/HiDPI mode switches, adaptive FPS throttling,
+// cursor toggles, privacy curtains, or multi-display / `CGVirtualDisplay` routing.
+
+static inline uint32_t kuku_bswap32_u(uint32_t v) {
+    return ((v & 0x000000FFu) << 24)
+        | ((v & 0x0000FF00u) << 8)
+        | ((v & 0x00FF0000u) >> 8)
+        | ((v & 0xFF000000u) >> 24);
+}
+
+static inline uint64_t kuku_bswap64_u(uint64_t v) {
+    return ((uint64_t)kuku_bswap32_u((uint32_t)(v & 0xFFFFFFFFULL)) << 32)
+        | (uint64_t)kuku_bswap32_u((uint32_t)(v >> 32));
+}
+
+static inline uint16_t kuku_bswap16_u(uint16_t v) {
+    return (uint16_t)((v << 8) | (v >> 8));
+}
+
+static inline float kuku_decode_pcm_channel_sample(
+    const uint8_t *base,
+    size_t sampleIndex,
+    BOOL isFloat,
+    BOOL isBigEndian,
+    uint32_t bitsPerChannel
+) {
+    if (!base) return 0.0f;
+    float out = 0.0f;
+    if (isFloat && bitsPerChannel == 32) {
+        uint32_t raw = 0;
+        memcpy(&raw, base + sampleIndex * 4, 4);
+        if (isBigEndian) raw = kuku_bswap32_u(raw);
+        memcpy(&out, &raw, 4);
+    } else if (isFloat && bitsPerChannel == 64) {
+        uint64_t raw = 0;
+        memcpy(&raw, base + sampleIndex * 8, 8);
+        if (isBigEndian) raw = kuku_bswap64_u(raw);
+        double d = 0.0;
+        memcpy(&d, &raw, 8);
+        out = (float)d;
+    } else if (!isFloat && bitsPerChannel == 16) {
+        uint16_t raw = 0;
+        memcpy(&raw, base + sampleIndex * 2, 2);
+        if (isBigEndian) raw = kuku_bswap16_u(raw);
+        out = (float)((int16_t)raw) / 32768.0f;
+    } else if (!isFloat && bitsPerChannel == 32) {
+        uint32_t raw = 0;
+        memcpy(&raw, base + sampleIndex * 4, 4);
+        if (isBigEndian) raw = kuku_bswap32_u(raw);
+        out = (float)((double)((int32_t)raw) / 2147483648.0);
+    } else if (!isFloat && bitsPerChannel == 24) {
+        const uint8_t *p = base + sampleIndex * 3;
+        int32_t v = isBigEndian
+            ? (int32_t)(((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2])
+            : (int32_t)(((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0]);
+        if (v & 0x00800000) {
+            v |= ~0x00FFFFFF;
+        }
+        out = (float)v / 8388608.0f;
+    }
+    if (!isfinite(out)) return 0.0f;
+    if (out > 1.0f) out = 1.0f;
+    if (out < -1.0f) out = -1.0f;
+    return out;
+}
+
+static inline void kuku_extract_stereo_float_frame(
+    const AudioBufferList *abl,
+    uint32_t ch,
+    BOOL isPlanar,
+    BOOL isFloat,
+    BOOL isBigEndian,
+    uint32_t bitsPerChannel,
+    size_t frameIdx,
+    float *outL,
+    float *outR
+) {
+    if (isPlanar) {
+        const uint8_t *bL = (const uint8_t *)abl->mBuffers[0].mData;
+        const uint8_t *bR = (ch > 1 && abl->mNumberBuffers > 1 && abl->mBuffers[1].mData != NULL)
+            ? (const uint8_t *)abl->mBuffers[1].mData
+            : bL;
+        float l = kuku_decode_pcm_channel_sample(bL, frameIdx, isFloat, isBigEndian, bitsPerChannel);
+        float r = (bR == bL)
+            ? l
+            : kuku_decode_pcm_channel_sample(bR, frameIdx, isFloat, isBigEndian, bitsPerChannel);
+        *outL = l;
+        *outR = r;
+    } else {
+        const uint8_t *inter = (const uint8_t *)abl->mBuffers[0].mData;
+        size_t baseIdx = frameIdx * (size_t)ch;
+        float l = kuku_decode_pcm_channel_sample(inter, baseIdx, isFloat, isBigEndian, bitsPerChannel);
+        float r = (ch > 1)
+            ? kuku_decode_pcm_channel_sample(inter, baseIdx + 1, isFloat, isBigEndian, bitsPerChannel)
+            : l;
+        *outL = l;
+        *outR = r;
+    }
+}
+
+@interface KukuMacDedicatedAudioCapture : NSObject <SCStreamOutput, SCStreamDelegate> {
+@public
+    os_unfair_lock _lock;
+    SCStream *_stream;
+    BOOL _active;
+    BOOL _starting;
+    uint64_t _streamGen;
+    uint32_t _boundDisplayId;
+    uint64_t _lastOnlineCheckNs;
+    CFAbsoluteTime _lastFailAt;
+    dispatch_queue_t _lifecycleQueue;
+    dispatch_queue_t _audioQueue;
+    int16_t _audioAccum[KUKU_AUDIO_PCM_LEN];
+    size_t _audioAccumFrames;
+    double _resamplePhase;
+    double _lastSrcRate;
+    float _prevSampleL;
+    float _prevSampleR;
+    BOOL _hasPrevSample;
+}
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer;
+- (void)resetResamplerOnAudioQueue;
+@end
+
+@implementation KukuMacDedicatedAudioCapture
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _stream = nil;
+        _active = NO;
+        _starting = NO;
+        _streamGen = 0;
+        _boundDisplayId = 0;
+        _lastOnlineCheckNs = 0;
+        _lastFailAt = 0.0;
+        dispatch_queue_attr_t hiAttr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,
+            QOS_CLASS_USER_INTERACTIVE,
+            0
+        );
+        _lifecycleQueue = dispatch_queue_create("com.kukuvm.remote.scaudio.lifecycle", DISPATCH_QUEUE_SERIAL);
+        _audioQueue = dispatch_queue_create("com.kukuvm.remote.scaudio.dedicated", hiAttr);
+        _audioAccumFrames = 0;
+        _resamplePhase = 0.0;
+        _lastSrcRate = 0.0;
+        _prevSampleL = 0.0f;
+        _prevSampleR = 0.0f;
+        _hasPrevSample = NO;
+    }
+    return self;
+}
+
+- (void)resetResamplerOnAudioQueue {
+    _audioAccumFrames = 0;
+    _resamplePhase = 0.0;
+    _lastSrcRate = 0.0;
+    _prevSampleL = 0.0f;
+    _prevSampleR = 0.0f;
+    _hasPrevSample = NO;
+}
+
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mChannelsPerFrame == 0) return;
+
+    CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numFrames <= 0) return;
+
+    uint32_t bits = asbd->mBitsPerChannel;
+    if (bits != 16 && bits != 24 && bits != 32 && bits != 64) return;
+    uint32_t bytesPerSample = bits / 8;
+
+    size_t neededSize = 0;
+    OSStatus sizeSt = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        &neededSize,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        0,
+        NULL
+    );
+    if (sizeSt != noErr || neededSize < sizeof(AudioBufferList) || neededSize > 65536) {
+        return;
+    }
+
+    _Alignas(16) uint8_t stackAbl[sizeof(AudioBufferList) + 16 * sizeof(AudioBuffer)];
+    uint8_t *heapAbl = NULL;
+    AudioBufferList *abl = NULL;
+    size_t ablCap = 0;
+    if (neededSize <= sizeof(stackAbl)) {
+        memset(stackAbl, 0, sizeof(stackAbl));
+        abl = (AudioBufferList *)stackAbl;
+        ablCap = sizeof(stackAbl);
+    } else {
+        heapAbl = (uint8_t *)calloc(1, neededSize);
+        if (!heapAbl) return;
+        abl = (AudioBufferList *)heapAbl;
+        ablCap = neededSize;
+    }
+
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        ablCap,
+        NULL,
+        NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuf
+    );
+    if (st != noErr || abl->mNumberBuffers == 0 || !abl->mBuffers[0].mData) {
+        if (blockBuf) CFRelease(blockBuf);
+        if (heapAbl) free(heapAbl);
+        return;
+    }
+
+    BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    BOOL isBigEndian = (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0;
+    uint32_t ch = asbd->mChannelsPerFrame;
+    BOOL nonInterleavedFlag = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    BOOL isPlanar = nonInterleavedFlag || (ch > 1 && abl->mNumberBuffers >= 2);
+    size_t frameStride = isPlanar ? (size_t)bytesPerSample : ((size_t)bytesPerSample * (size_t)ch);
+    if (frameStride == 0) {
+        if (blockBuf) CFRelease(blockBuf);
+        if (heapAbl) free(heapAbl);
+        return;
+    }
+
+    size_t availFrames = (size_t)abl->mBuffers[0].mDataByteSize / frameStride;
+    if (isPlanar && ch > 1 && abl->mNumberBuffers > 1 && abl->mBuffers[1].mData != NULL) {
+        size_t availR = (size_t)abl->mBuffers[1].mDataByteSize / frameStride;
+        if (availR < availFrames) availFrames = availR;
+    }
+    size_t totalFrames = (size_t)numFrames < availFrames ? (size_t)numFrames : availFrames;
+    if (totalFrames == 0) {
+        if (blockBuf) CFRelease(blockBuf);
+        if (heapAbl) free(heapAbl);
+        return;
+    }
+
+    double srcRate = (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 384000.0)
+        ? asbd->mSampleRate
+        : 48000.0;
+    if (fabs(srcRate - _lastSrcRate) > 1.0) {
+        _lastSrcRate = srcRate;
+        _resamplePhase = 0.0;
+        _hasPrevSample = NO;
+    }
+    double ratio = srcRate / 24000.0;
+    if (ratio < 0.25) ratio = 0.25;
+    if (ratio > 16.0) ratio = 16.0;
+
+    if (!_hasPrevSample) {
+        kuku_extract_stereo_float_frame(
+            abl, ch, isPlanar, isFloat, isBigEndian, bits, 0, &_prevSampleL, &_prevSampleR
+        );
+        _hasPrevSample = YES;
+        _resamplePhase = 0.0;
+    }
+
+    float prevL = _prevSampleL;
+    float prevR = _prevSampleR;
+    double maxIdx = (double)(totalFrames - 1);
+
+    while (_resamplePhase <= maxIdx) {
+        // Sample at `_resamplePhase` with linear interpolation across buffer boundary (`-1.0` = `prev`)
+        float l0 = 0.0f;
+        float r0 = 0.0f;
+        if (_resamplePhase <= -1.0) {
+            l0 = prevL;
+            r0 = prevR;
+        } else if (_resamplePhase < 0.0) {
+            float f0L = 0.0f;
+            float f0R = 0.0f;
+            kuku_extract_stereo_float_frame(
+                abl, ch, isPlanar, isFloat, isBigEndian, bits, 0, &f0L, &f0R
+            );
+            float t = (float)(_resamplePhase + 1.0);
+            l0 = prevL + t * (f0L - prevL);
+            r0 = prevR + t * (f0R - prevR);
+        } else {
+            size_t idx0 = (size_t)_resamplePhase;
+            float frac = (float)(_resamplePhase - (double)idx0);
+            kuku_extract_stereo_float_frame(
+                abl, ch, isPlanar, isFloat, isBigEndian, bits, idx0, &l0, &r0
+            );
+            if (frac > 1e-4f && idx0 + 1 < totalFrames) {
+                float lNext = 0.0f;
+                float rNext = 0.0f;
+                kuku_extract_stereo_float_frame(
+                    abl, ch, isPlanar, isFloat, isBigEndian, bits, idx0 + 1, &lNext, &rNext
+                );
+                l0 += frac * (lNext - l0);
+                r0 += frac * (rNext - r0);
+            }
+        }
+
+        // 2-tap anti-aliasing low-pass filter when downsampling (`>= 33.6 kHz` -> `24 kHz`)
+        if (ratio >= 1.4) {
+            double midPos = _resamplePhase - 0.5 * ratio;
+            float l1 = 0.0f;
+            float r1 = 0.0f;
+            if (midPos <= -1.0) {
+                l1 = prevL;
+                r1 = prevR;
+            } else if (midPos < 0.0) {
+                float f0L = 0.0f;
+                float f0R = 0.0f;
+                kuku_extract_stereo_float_frame(
+                    abl, ch, isPlanar, isFloat, isBigEndian, bits, 0, &f0L, &f0R
+                );
+                float t = (float)(midPos + 1.0);
+                l1 = prevL + t * (f0L - prevL);
+                r1 = prevR + t * (f0R - prevR);
+            } else {
+                size_t idx1 = (size_t)midPos;
+                float frac1 = (float)(midPos - (double)idx1);
+                kuku_extract_stereo_float_frame(
+                    abl, ch, isPlanar, isFloat, isBigEndian, bits, idx1, &l1, &r1
+                );
+                if (frac1 > 1e-4f && idx1 + 1 < totalFrames) {
+                    float lNext = 0.0f;
+                    float rNext = 0.0f;
+                    kuku_extract_stereo_float_frame(
+                        abl, ch, isPlanar, isFloat, isBigEndian, bits, idx1 + 1, &lNext, &rNext
+                    );
+                    l1 += frac1 * (lNext - l1);
+                    r1 += frac1 * (rNext - r1);
+                }
+            }
+            l0 = 0.5f * (l0 + l1);
+            r0 = 0.5f * (r0 + r1);
+        }
+
+        float lScaled = l0 * 32767.0f;
+        float rScaled = r0 * 32767.0f;
+        if (lScaled > 32767.0f) lScaled = 32767.0f;
+        if (lScaled < -32768.0f) lScaled = -32768.0f;
+        if (rScaled > 32767.0f) rScaled = 32767.0f;
+        if (rScaled < -32768.0f) rScaled = -32768.0f;
+
+        _audioAccum[_audioAccumFrames * 2] = (int16_t)llroundf(lScaled);
+        _audioAccum[_audioAccumFrames * 2 + 1] = (int16_t)llroundf(rScaled);
+        _audioAccumFrames += 1;
+
+        if (_audioAccumFrames >= KUKU_AUDIO_FRAME_SAMPLES) {
+            os_unfair_lock_lock(&gAudioRingLock);
+            gAudioSeq += 1;
+            if (gAudioSeq == 0) gAudioSeq = 1;
+            size_t slotIdx;
+            if (gAudioCount < KUKU_AUDIO_PCM_RING_CAP) {
+                slotIdx = (gAudioHead + gAudioCount) % KUKU_AUDIO_PCM_RING_CAP;
+                gAudioCount += 1;
+            } else {
+                slotIdx = gAudioHead;
+                gAudioHead = (gAudioHead + 1) % KUKU_AUDIO_PCM_RING_CAP;
+            }
+            memcpy(gAudioRing[slotIdx], _audioAccum, sizeof(_audioAccum));
+            gAudioRingSeq[slotIdx] = gAudioSeq;
+            os_unfair_lock_unlock(&gAudioRingLock);
+            _audioAccumFrames = 0;
+        }
+
+        _resamplePhase += ratio;
+    }
+
+    kuku_extract_stereo_float_frame(
+        abl, ch, isPlanar, isFloat, isBigEndian, bits, totalFrames - 1, &_prevSampleL, &_prevSampleR
+    );
+    _resamplePhase -= (double)totalFrames;
+    if (_resamplePhase < -1.0) {
+        _resamplePhase = -1.0;
+    }
+
+    if (blockBuf) CFRelease(blockBuf);
+    if (heapAbl) free(heapAbl);
+}
+
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type {
+    if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+        return;
+    }
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            os_unfair_lock_lock(&_lock);
+            BOOL validStream = (_active && stream == _stream);
+            os_unfair_lock_unlock(&_lock);
+            if (validStream) {
+                [self handleAudioSampleBuffer:sampleBuffer];
+            }
+        }
+    }
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)error;
+    os_unfair_lock_lock(&_lock);
+    if (stream != nil && stream == _stream) {
+        _active = NO;
+        _starting = NO;
+        _stream = nil;
+        _boundDisplayId = 0;
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
+@end
+
+static os_unfair_lock gAudioCapSingletonLock = OS_UNFAIR_LOCK_INIT;
+static KukuMacDedicatedAudioCapture *gDedicatedAudioCap = nil;
+
+static KukuMacDedicatedAudioCapture *kuku_get_dedicated_audio_capture(void) {
+    os_unfair_lock_lock(&gAudioCapSingletonLock);
+    if (!gDedicatedAudioCap) {
+        gDedicatedAudioCap = [[KukuMacDedicatedAudioCapture alloc] init];
+    }
+    KukuMacDedicatedAudioCapture *inst = gDedicatedAudioCap;
+    os_unfair_lock_unlock(&gAudioCapSingletonLock);
+    return inst;
+}
 
 #define KUKU_MAX_CONCURRENT_DISPLAYS 4
 #define KUKU_SECONDARY_IDLE_REAP_NS (15ULL * 1000000000ULL)
@@ -1297,13 +1599,11 @@ static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
     SCStream *oldStream = nil;
     CVPixelBufferRef oldPb = NULL;
     dispatch_semaphore_t pendingSem = nil;
-    uint32_t stoppedDid = 0;
     os_unfair_lock_lock(&cap->_lock);
     cap->_streamGen += 1;
     oldStream = cap->_stream;
     oldPb = cap->_lastPixelBuf;
     pendingSem = cap->_firstFrameSem;
-    stoppedDid = cap->_displayId;
     cap->_lastPixelBuf = NULL;
     cap->_stream = nil;
     cap->_activeFilter = nil;
@@ -1330,36 +1630,11 @@ static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
     if (oldStream) {
         [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
-    if (stoppedDid != 0) {
-        uint32_t replacementOwner = 0;
-        os_unfair_lock_lock(&gInitLock);
-        for (NSNumber *key in gCapturesByDisplay) {
-            KukuMacCaptureOutput *other = gCapturesByDisplay[key];
-            if (other && other != cap) {
-                os_unfair_lock_lock(&other->_lock);
-                BOOL otherActive = (other->_active && other->_stream != nil);
-                uint32_t otherDid = other->_displayId;
-                os_unfair_lock_unlock(&other->_lock);
-                if (otherActive && otherDid != 0) {
-                    replacementOwner = otherDid;
-                    break;
-                }
-            }
-        }
-        os_unfair_lock_unlock(&gInitLock);
-        uint32_t expected = stoppedDid;
-        atomic_compare_exchange_strong_explicit(
-            &g_audio_owner_display_id,
-            &expected,
-            replacementOwner,
-            memory_order_acq_rel,
-            memory_order_relaxed
-        );
-    }
 }
 
 static void kuku_reap_idle_secondary_captures(void) {
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    kuku_maybe_reap_idle_dedicated_audio(nowNs);
     NSMutableArray<KukuMacCaptureOutput *> *toStop = [NSMutableArray array];
 
     os_unfair_lock_lock(&gInitLock);
@@ -1898,14 +2173,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         BOOL alreadySame = (cap->_active && cap->_stream != nil);
         os_unfair_lock_unlock(&cap->_lock);
         if (alreadySame) {
-            uint32_t expectedOwner = 0;
-            atomic_compare_exchange_strong_explicit(
-                &g_audio_owner_display_id,
-                &expectedOwner,
-                resolvedId,
-                memory_order_acq_rel,
-                memory_order_relaxed
-            );
+            kuku_ensure_dedicated_audio_started_async(resolvedId);
             kuku_maybe_refresh_excluded_windows_for_cap(cap);
             // Instant 0ms display switch / secondary viewer attach: emit an immediate IDR keyframe
             // from the already-warm `SCStream` & `VTCompressionSession` without tearing down anything!
@@ -2037,19 +2305,6 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                 dispatch_semaphore_signal(sem);
                 return;
             }
-            if (@available(macOS 13.0, *)) {
-                NSError *audioAddErr = nil;
-                [stream addStreamOutput:cap type:SCStreamOutputTypeAudio sampleHandlerQueue:cap->_audioQueue error:&audioAddErr];
-            }
-
-            uint32_t expectedOwner = 0;
-            atomic_compare_exchange_strong_explicit(
-                &g_audio_owner_display_id,
-                &expectedOwner,
-                target.displayID,
-                memory_order_acq_rel,
-                memory_order_relaxed
-            );
 
             // Pre-arm stream state BEFORE `startCaptureWithCompletionHandler:` so if `SCStream` delivers
             // its very first `CMSampleBuffer` on `_sampleQueue` microseconds before the completion block
@@ -2103,6 +2358,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                         startedFilter = filter;
                         startedCfg = cfg;
                         resultCode = 0;
+                        kuku_ensure_dedicated_audio_started_async(target.displayID);
                     }
                 }
                 dispatch_semaphore_signal(sem);
@@ -2172,7 +2428,7 @@ void kuku_macos_capture_stop(void) {
     gPrimaryDisplayId = 0;
     os_unfair_lock_unlock(&gInitLock);
 
-    atomic_store_explicit(&g_audio_owner_display_id, 0u, memory_order_release);
+    kuku_stop_dedicated_audio_capture(YES);
     os_unfair_lock_lock(&gAudioRingLock);
     gAudioHead = 0;
     gAudioCount = 0;
@@ -2446,9 +2702,13 @@ void kuku_macos_sync_blackout_screen_geometry(void);
 
 void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
     kuku_macos_sync_blackout_screen_geometry();
+    BOOL canQuerySck = kuku_macos_preflight_screen_capture() != 0;
     NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
     for (KukuMacCaptureOutput *cap in allCaps) {
         BOOL refreshed = NO;
+        SCStream *activeStream = nil;
+        uint32_t targetDisplayId = 0;
+        uint64_t expectedGen = 0;
         os_unfair_lock_lock(&cap->_lock);
         if (cap->_active && cap->_stream != nil && (display_id == 0 || cap->_displayId == display_id)) {
             uint32_t did = cap->_displayId;
@@ -2469,12 +2729,107 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                 cap->_srcDisplayW = srcW;
                 cap->_srcDisplayH = srcH;
             }
-            kuku_apply_stream_output_locked(cap, NO);
+            activeStream = cap->_stream;
+            targetDisplayId = did;
+            expectedGen = cap->_streamGen;
+            kuku_apply_stream_output_locked(cap, YES);
             refreshed = YES;
         }
         os_unfair_lock_unlock(&cap->_lock);
         if (refreshed) {
             kuku_schedule_cached_idr(cap, 0);
+            if (canQuerySck && activeStream != nil && targetDisplayId != 0) {
+                [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                           onScreenWindowsOnly:NO
+                                                             completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                    if (error || !content || content.displays.count == 0) {
+                        return;
+                    }
+                    SCDisplay *target = nil;
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == targetDisplayId) {
+                            target = d;
+                            break;
+                        }
+                    }
+                    if (!target) {
+                        return;
+                    }
+                    NSSet<NSNumber *> *matchedIds = nil;
+                    NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedIds);
+                    SCContentFilter *freshFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+                    [activeStream updateContentFilter:freshFilter completionHandler:^(NSError * _Nullable updErr) {
+                        if (updErr) {
+                            return;
+                        }
+                        BOOL sameStream = NO;
+                        uint32_t shotW = 0;
+                        uint32_t shotH = 0;
+                        uint32_t shotFps = 60;
+                        os_unfair_lock_lock(&cap->_lock);
+                        if (cap->_active && cap->_stream == activeStream && cap->_streamGen == expectedGen) {
+                            cap->_activeFilter = freshFilter;
+                            if (matchedIds != nil) {
+                                cap->_excludedWindowIds = matchedIds;
+                            }
+                            cap->_forceKeyframe = YES;
+                            cap->_idleSettleLeft = 3;
+                            uint32_t latestSrcW = (uint32_t)target.width;
+                            uint32_t latestSrcH = (uint32_t)target.height;
+                            CGDisplayModeRef latestMode = CGDisplayCopyDisplayMode(targetDisplayId);
+                            if (latestMode != NULL) {
+                                size_t lPxW = CGDisplayModeGetPixelWidth(latestMode);
+                                size_t lPxH = CGDisplayModeGetPixelHeight(latestMode);
+                                CGDisplayModeRelease(latestMode);
+                                if (lPxW >= (size_t)latestSrcW && lPxH >= (size_t)latestSrcH && lPxW <= 16384 && lPxH <= 16384) {
+                                    latestSrcW = (uint32_t)lPxW;
+                                    latestSrcH = (uint32_t)lPxH;
+                                }
+                            }
+                            if (latestSrcW >= 240 && latestSrcH >= 240 && (latestSrcW != cap->_srcDisplayW || latestSrcH != cap->_srcDisplayH)) {
+                                cap->_srcDisplayW = latestSrcW;
+                                cap->_srcDisplayH = latestSrcH;
+                                kuku_apply_stream_output_locked(cap, NO);
+                            }
+                            if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+                                kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &shotW, &shotH);
+                            } else {
+                                shotW = cap->_configuredOutW;
+                                shotH = cap->_configuredOutH;
+                            }
+                            shotFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
+                            sameStream = YES;
+                        }
+                        os_unfair_lock_unlock(&cap->_lock);
+
+                        if (sameStream && shotW >= 240 && shotH >= 240 && kuku_macos_at_least(14)) {
+                            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                            SCStreamConfiguration *shotCfg = kuku_build_scstream_config(shotW, shotH, shotFps, showCursor);
+                            kuku_capture_single_shot_if_available(freshFilter, shotCfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
+                                if (!shotErr && sample != NULL) {
+                                    CFRetain(sample);
+                                    dispatch_async(cap->_sampleQueue, ^{
+                                        os_unfair_lock_lock(&cap->_lock);
+                                        BOOL stillSame = (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream);
+                                        if (stillSame) {
+                                            cap->_forceKeyframe = YES;
+                                        }
+                                        os_unfair_lock_unlock(&cap->_lock);
+                                        if (stillSame) {
+                                            [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
+                                        }
+                                        CFRelease(sample);
+                                    });
+                                } else {
+                                    kuku_schedule_cached_idr(cap, 0);
+                                }
+                            });
+                        } else if (sameStream) {
+                            kuku_schedule_cached_idr(cap, 0);
+                        }
+                    }];
+                }];
+            }
         }
     }
 }
@@ -2490,12 +2845,260 @@ const void *kuku_macos_copy_all_display_modes(uint32_t display_id) {
     }
 }
 
+#define KUKU_AUDIO_IDLE_REAP_NS (6ULL * 1000000000ULL)
+#define KUKU_AUDIO_DISPLAY_CHECK_NS (2ULL * 1000000000ULL)
+
+static void kuku_stop_dedicated_audio_on_lifecycle_queue(KukuMacDedicatedAudioCapture *audioCap) {
+    SCStream *oldStream = nil;
+    os_unfair_lock_lock(&audioCap->_lock);
+    audioCap->_streamGen += 1;
+    oldStream = audioCap->_stream;
+    audioCap->_stream = nil;
+    audioCap->_active = NO;
+    audioCap->_starting = NO;
+    audioCap->_boundDisplayId = 0;
+    os_unfair_lock_unlock(&audioCap->_lock);
+
+    dispatch_async(audioCap->_audioQueue, ^{
+        [audioCap resetResamplerOnAudioQueue];
+    });
+    if (oldStream) {
+        [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
+    }
+}
+
+static void kuku_stop_dedicated_audio_capture(BOOL waitSync) {
+    os_unfair_lock_lock(&gAudioCapSingletonLock);
+    KukuMacDedicatedAudioCapture *audioCap = gDedicatedAudioCap;
+    os_unfair_lock_unlock(&gAudioCapSingletonLock);
+    if (!audioCap) {
+        return;
+    }
+    if (waitSync) {
+        dispatch_sync(audioCap->_lifecycleQueue, ^{
+            kuku_stop_dedicated_audio_on_lifecycle_queue(audioCap);
+        });
+    } else {
+        dispatch_async(audioCap->_lifecycleQueue, ^{
+            kuku_stop_dedicated_audio_on_lifecycle_queue(audioCap);
+        });
+    }
+}
+
+static void kuku_maybe_reap_idle_dedicated_audio(uint64_t nowNs) {
+    os_unfair_lock_lock(&gAudioCapSingletonLock);
+    KukuMacDedicatedAudioCapture *audioCap = gDedicatedAudioCap;
+    os_unfair_lock_unlock(&gAudioCapSingletonLock);
+    if (!audioCap) {
+        return;
+    }
+    uint64_t lastPoll = atomic_load_explicit(&g_last_audio_poll_ns, memory_order_acquire);
+    BOOL shouldReap = NO;
+    os_unfair_lock_lock(&audioCap->_lock);
+    if ((audioCap->_active || audioCap->_starting)
+        && (lastPoll == 0 || (nowNs > lastPoll && (nowNs - lastPoll) > KUKU_AUDIO_IDLE_REAP_NS))) {
+        shouldReap = YES;
+    }
+    os_unfair_lock_unlock(&audioCap->_lock);
+    if (shouldReap) {
+        dispatch_async(audioCap->_lifecycleQueue, ^{
+            uint64_t freshNow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t freshPoll = atomic_load_explicit(&g_last_audio_poll_ns, memory_order_acquire);
+            if (freshPoll == 0 || (freshNow > freshPoll && (freshNow - freshPoll) > KUKU_AUDIO_IDLE_REAP_NS)) {
+                kuku_stop_dedicated_audio_on_lifecycle_queue(audioCap);
+            }
+        });
+    }
+}
+
+static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
+    if (!(@available(macOS 13.0, *))) {
+        return;
+    }
+    if (!kuku_macos_preflight_screen_capture()) {
+        return;
+    }
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    atomic_store_explicit(&g_last_audio_poll_ns, nowNs, memory_order_release);
+
+    os_unfair_lock_lock(&gInitLock);
+    kuku_ensure_capture_map_locked();
+    os_unfair_lock_unlock(&gInitLock);
+
+    KukuMacDedicatedAudioCapture *audioCap = kuku_get_dedicated_audio_capture();
+    CFAbsoluteTime nowAbs = CFAbsoluteTimeGetCurrent();
+    BOOL needTopologyRebind = NO;
+
+    os_unfair_lock_lock(&audioCap->_lock);
+    if (audioCap->_active && audioCap->_stream != nil) {
+        if (audioCap->_boundDisplayId != 0
+            && (nowNs - audioCap->_lastOnlineCheckNs) >= KUKU_AUDIO_DISPLAY_CHECK_NS) {
+            audioCap->_lastOnlineCheckNs = nowNs;
+            if (!CGDisplayIsOnline(audioCap->_boundDisplayId)) {
+                needTopologyRebind = YES;
+            }
+        }
+        if (!needTopologyRebind) {
+            os_unfair_lock_unlock(&audioCap->_lock);
+            return;
+        }
+    }
+    if (audioCap->_starting) {
+        os_unfair_lock_unlock(&audioCap->_lock);
+        return;
+    }
+    if (audioCap->_lastFailAt > 0.0 && (nowAbs - audioCap->_lastFailAt) < 0.6) {
+        os_unfair_lock_unlock(&audioCap->_lock);
+        return;
+    }
+    audioCap->_starting = YES;
+    uint64_t myGen = ++audioCap->_streamGen;
+    os_unfair_lock_unlock(&audioCap->_lock);
+
+    dispatch_async(audioCap->_lifecycleQueue, ^{
+        if (!kuku_macos_preflight_screen_capture()) {
+            os_unfair_lock_lock(&audioCap->_lock);
+            if (audioCap->_streamGen == myGen) {
+                audioCap->_starting = NO;
+            }
+            os_unfair_lock_unlock(&audioCap->_lock);
+            return;
+        }
+
+        SCStream *staleStream = nil;
+        os_unfair_lock_lock(&audioCap->_lock);
+        if (audioCap->_streamGen != myGen) {
+            os_unfair_lock_unlock(&audioCap->_lock);
+            return;
+        }
+        staleStream = audioCap->_stream;
+        audioCap->_stream = nil;
+        audioCap->_active = NO;
+        audioCap->_boundDisplayId = 0;
+        os_unfair_lock_unlock(&audioCap->_lock);
+        if (staleStream) {
+            [staleStream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+        }
+
+        uint32_t preferredId = kuku_resolve_display_id(hintDisplayId);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+            if (error || !content || content.displays.count == 0) {
+                os_unfair_lock_lock(&audioCap->_lock);
+                if (audioCap->_streamGen == myGen) {
+                    audioCap->_starting = NO;
+                    audioCap->_lastFailAt = CFAbsoluteTimeGetCurrent();
+                }
+                os_unfair_lock_unlock(&audioCap->_lock);
+                return;
+            }
+
+            SCDisplay *target = nil;
+            uint32_t mainId = CGMainDisplayID();
+            for (SCDisplay *d in content.displays) {
+                if (mainId != 0 && d.displayID == mainId) {
+                    target = d;
+                    break;
+                }
+            }
+            if (!target) {
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == preferredId) {
+                        target = d;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                target = content.displays.firstObject;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.showsCursor = NO;
+            cfg.queueDepth = 3;
+            cfg.minimumFrameInterval = CMTimeMake(1, 1);
+            if (@available(macOS 13.0, *)) {
+                cfg.capturesAudio = YES;
+                cfg.sampleRate = 48000;
+                cfg.channelCount = 2;
+                cfg.excludesCurrentProcessAudio = YES;
+            }
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:audioCap];
+            BOOL addedOk = NO;
+            if (@available(macOS 13.0, *)) {
+                NSError *audioAddErr = nil;
+                addedOk = [stream addStreamOutput:audioCap
+                                             type:SCStreamOutputTypeAudio
+                               sampleHandlerQueue:audioCap->_audioQueue
+                                            error:&audioAddErr];
+                if (audioAddErr != nil) {
+                    addedOk = NO;
+                }
+            }
+            if (!addedOk) {
+                os_unfair_lock_lock(&audioCap->_lock);
+                if (audioCap->_streamGen == myGen) {
+                    audioCap->_starting = NO;
+                    audioCap->_lastFailAt = CFAbsoluteTimeGetCurrent();
+                }
+                os_unfair_lock_unlock(&audioCap->_lock);
+                return;
+            }
+
+            os_unfair_lock_lock(&audioCap->_lock);
+            if (audioCap->_streamGen != myGen) {
+                os_unfair_lock_unlock(&audioCap->_lock);
+                return;
+            }
+            audioCap->_stream = stream;
+            audioCap->_boundDisplayId = target.displayID;
+            audioCap->_lastOnlineCheckNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            audioCap->_active = YES;
+            os_unfair_lock_unlock(&audioCap->_lock);
+
+            dispatch_async(audioCap->_audioQueue, ^{
+                [audioCap resetResamplerOnAudioQueue];
+            });
+
+            [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
+                BOOL shouldStopSuperseded = NO;
+                os_unfair_lock_lock(&audioCap->_lock);
+                if (audioCap->_streamGen != myGen) {
+                    shouldStopSuperseded = (startErr == nil);
+                } else {
+                    audioCap->_starting = NO;
+                    if (startErr != nil) {
+                        audioCap->_active = NO;
+                        audioCap->_stream = nil;
+                        audioCap->_boundDisplayId = 0;
+                        audioCap->_lastFailAt = CFAbsoluteTimeGetCurrent();
+                    } else {
+                        audioCap->_lastFailAt = 0.0;
+                    }
+                }
+                os_unfair_lock_unlock(&audioCap->_lock);
+
+                if (shouldStopSuperseded) {
+                    [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+                }
+            }];
+        }];
+    });
+}
+
 int kuku_macos_capture_take_audio_pcm24k(
     uint32_t after_seq,
     uint32_t *out_seq,
     int16_t *out_pcm960
 ) {
     if (!out_seq || !out_pcm960) return 0;
+    kuku_ensure_dedicated_audio_started_async(0);
     os_unfair_lock_lock(&gAudioRingLock);
     if (gAudioCount == 0) {
         os_unfair_lock_unlock(&gAudioRingLock);
@@ -4117,8 +4720,8 @@ int kuku_macos_update_virtual_display_hidpi(
     uint32_t h = height >= 600 ? (height & ~1u) : 1080;
     double hz = (refreshRate >= 30 && refreshRate <= 144) ? (double)refreshRate : 60.0;
     BOOL useHiDpi = (hiDpi != 0);
-    uint32_t maxW = (w * 2 > 5120) ? (w * 2 <= 6144 ? w * 2 : 6144) : 5120;
-    uint32_t maxH = (h * 2 > 2880) ? (h * 2 <= 3456 ? h * 2 : 3456) : 2880;
+    uint32_t maxW = 6144;
+    uint32_t maxH = 3456;
 
     __block BOOL applied = NO;
     dispatch_sync(kuku_virtual_display_queue(), ^{
@@ -4134,8 +4737,51 @@ int kuku_macos_update_virtual_display_hidpi(
         }
     });
     if (applied) {
-        struct timespec ts = { 0, 35 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
+        uint32_t expectW = (useHiDpi && (w * 2 > maxW || h * 2 > maxH) && (w / 2) >= 800 && (h / 2) >= 600)
+            ? ((w / 2) & ~1u)
+            : w;
+        uint32_t expectH = (useHiDpi && (w * 2 > maxW || h * 2 > maxH) && (w / 2) >= 800 && (h / 2) >= 600)
+            ? ((h / 2) & ~1u)
+            : h;
+        for (int iter = 0; iter < 16; iter++) {
+            BOOL anyMatchingDpi = NO;
+            BOOL anyHiDpi = NO;
+            BOOL exactTargetReady = NO;
+            CFArrayRef arr = (CFArrayRef)kuku_macos_copy_all_display_modes(displayId);
+            if (arr != NULL) {
+                CFIndex n = CFArrayGetCount(arr);
+                for (CFIndex i = 0; i < n; i++) {
+                    CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(arr, i);
+                    if (m == NULL || !CGDisplayModeIsUsableForDesktopGUI(m)) {
+                        continue;
+                    }
+                    size_t lw = CGDisplayModeGetWidth(m);
+                    size_t lh = CGDisplayModeGetHeight(m);
+                    if (lw == 0 || lh == 0) {
+                        continue;
+                    }
+                    BOOL modeIsHiDpi = (CGDisplayModeGetPixelWidth(m) > lw) ? YES : NO;
+                    if (modeIsHiDpi) {
+                        anyHiDpi = YES;
+                    }
+                    if (modeIsHiDpi == useHiDpi) {
+                        anyMatchingDpi = YES;
+                        if (lw == (size_t)expectW && lh == (size_t)expectH) {
+                            exactTargetReady = YES;
+                        }
+                    }
+                }
+                CFRelease(arr);
+            }
+            BOOL ready = useHiDpi
+                ? (exactTargetReady || (iter >= 4 && anyMatchingDpi))
+                : (anyMatchingDpi && (!anyHiDpi || iter >= 4));
+            if (ready) {
+                break;
+            }
+            struct timespec ts = { 0, 25 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
         return 0;
     }
     return -2;
@@ -4185,10 +4831,11 @@ int kuku_macos_create_virtual_display(
             if ([desc respondsToSelector:@selector(setName:)]) {
                 [desc setValue:dispName forKey:@"name"];
             }
-            // Reserve up to 5K (`5120x2880`) backing capability on descriptor so HiDPI (`setHiDPI:1`)
-            // can be toggled dynamically in-session via `applySettings:` without recreating the display.
-            uint32_t maxW = (w * 2 > 5120) ? (w * 2 <= 6144 ? w * 2 : 6144) : 5120;
-            uint32_t maxH = (h * 2 > 2880) ? (h * 2 <= 3456 ? h * 2 : 3456) : 2880;
+            // Reserve up to 6K (`6144x3456`) backing capability on descriptor so HiDPI (`setHiDPI:1`,
+            // including 16:10 `2560x1600 @ 2x = 5120x3200`) can be toggled dynamically in-session via
+            // `applySettings:` without recreating the display.
+            uint32_t maxW = 6144;
+            uint32_t maxH = 3456;
             if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) [desc setMaxPixelsWide:maxW];
             if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) [desc setMaxPixelsHigh:maxH];
             if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) {
@@ -4760,31 +5407,63 @@ int kuku_macos_set_host_cursor_hidden(int hidden) {
     return rc;
 }
 
+static os_unfair_lock gPasteboardBundleCacheLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gCachedPasteboardSeq = UINT64_MAX;
+static char *gCachedPasteboardJson = NULL;
+
+uint64_t kuku_macos_clipboard_change_count(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return 0;
+        NSInteger cc = [pb changeCount];
+        return (cc > 0) ? (uint64_t)cc : 0;
+    }
+}
+
 char *kuku_macos_read_clipboard_bundle_json(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSInteger cc = [pb changeCount];
         uint64_t seq = (cc >= 0) ? (uint64_t)cc : 0;
 
+        os_unfair_lock_lock(&gPasteboardBundleCacheLock);
+        if (seq != 0 && seq == gCachedPasteboardSeq && gCachedPasteboardJson != NULL) {
+            size_t cachedLen = strlen(gCachedPasteboardJson);
+            char *dup = (char *)malloc(cachedLen + 1);
+            if (dup) {
+                memcpy(dup, gCachedPasteboardJson, cachedLen + 1);
+            }
+            os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+            return dup;
+        }
+        os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+
+        // Skip synchronous Universal Clipboard (Continuity Handoff) pulls during background reads
+        // so periodic auto-clipboard checks never stall or pop "Pasting from iPhone..." banners.
+        NSArray<NSPasteboardType> *types = [pb types];
+        BOOL isRemoteContinuity = types && [types containsObject:@"com.apple.is-remote-clipboard"];
+
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
-        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
-        NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        for (id obj in urls) {
-            if (![obj isKindOfClass:[NSURL class]]) continue;
-            NSURL *u = (NSURL *)obj;
-            if (![u isFileURL]) continue;
-            NSString *p = u.path;
-            if (p.length == 0 || [seen containsObject:p]) continue;
-            if (![fm fileExistsAtPath:p]) continue;
-            [seen addObject:p];
-            [paths addObject:p];
-            if (paths.count >= 64) break;
+        if (!isRemoteContinuity) {
+            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+            NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
+            NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (id obj in urls) {
+                if (![obj isKindOfClass:[NSURL class]]) continue;
+                NSURL *u = (NSURL *)obj;
+                if (![u isFileURL]) continue;
+                NSString *p = u.path;
+                if (p.length == 0 || [seen containsObject:p]) continue;
+                if (![fm fileExistsAtPath:p]) continue;
+                [seen addObject:p];
+                [paths addObject:p];
+                if (paths.count >= 64) break;
+            }
         }
 
         NSString *text = @"";
-        if (paths.count == 0) {
+        if (paths.count == 0 && !isRemoteContinuity) {
             NSString *s = [pb stringForType:NSPasteboardTypeString];
             if (!s) {
 #pragma clang diagnostic push
@@ -4816,6 +5495,21 @@ char *kuku_macos_read_clipboard_bundle_json(void) {
         }
         memcpy(buf, jsonData.bytes, jsonData.length);
         buf[jsonData.length] = '\0';
+
+        if (!isRemoteContinuity && seq != 0) {
+            os_unfair_lock_lock(&gPasteboardBundleCacheLock);
+            if (gCachedPasteboardJson) {
+                free(gCachedPasteboardJson);
+                gCachedPasteboardJson = NULL;
+            }
+            char *cacheCopy = (char *)malloc(jsonData.length + 1);
+            if (cacheCopy) {
+                memcpy(cacheCopy, buf, jsonData.length + 1);
+                gCachedPasteboardJson = cacheCopy;
+                gCachedPasteboardSeq = seq;
+            }
+            os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+        }
         return buf;
     }
 }

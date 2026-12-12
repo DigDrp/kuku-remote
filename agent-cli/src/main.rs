@@ -3219,6 +3219,7 @@ fn spawn_server_cloud_mesh(
         wan_addrs: Vec::new(),
         requires_pin: backend.requires_pin(),
         targets: backend.list_targets(),
+        ext: kuku_proto::KrpExtBag::new(),
     };
     spawn_cloud_mesh_agent(
         cs.cloud_base_url.clone(),

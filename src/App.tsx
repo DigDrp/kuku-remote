@@ -90,7 +90,7 @@ import { CrashReportDialog } from "./components/CrashReportDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
-import { SettingsCenterView } from "./components/SettingsCenterView";
+import { SettingsCenterView, type SettingsMenuSection } from "./components/SettingsCenterView";
 import {
   AvatarPickerModal,
   loadLocalAvatar,
@@ -178,6 +178,7 @@ import type {
   InputDomainEvent,
   KeymapProfile,
   LocalCrashPendingReport,
+  LocalClipboardFileItem,
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
@@ -197,6 +198,11 @@ import type {
   StreamQualityPreset,
 } from "./types/remote";
 import { resolveStreamQualityWire } from "./types/remote";
+import {
+  computeClipboardContentSignature,
+  evaluateSmartClipboardEntrySync,
+  formatClipboardRelativeAge,
+} from "./utils/smartClipboard";
 
 function isSameJsonArray<T>(prev: readonly T[], next: readonly T[]): boolean {
   if (prev === next) return true;
@@ -493,6 +499,18 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<
     "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
   >("devices");
+  const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
+    section: SettingsMenuSection;
+    seq: number;
+  }>({ section: "account", seq: 0 });
+  const prevNonSettingsSectionRef = useRef<
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "assist"
+  >("devices");
+  useEffect(() => {
+    if (activeSection !== "settings") {
+      prevNonSettingsSectionRef.current = activeSection;
+    }
+  }, [activeSection]);
   const [assistTargetInput, setAssistTargetInput] = useState("");
   const [assistCodeInput, setAssistCodeInput] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
@@ -807,7 +825,7 @@ export default function App() {
   const isIosMobile = isIosClient();
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
-  const [autoClipboard, setAutoClipboard] = useState(false);
+  const autoClipboard = stageShortcutPrefs.smartClipboardEnabled;
   const lastPushedClipSeqRef = useRef<number>(0);
   const lastLocalNicHashRef = useRef<number>(0);
   const silentUpgradeInFlightRef = useRef<boolean>(false);
@@ -903,6 +921,16 @@ export default function App() {
   const canvasWebglRemountStreakRef = useRef<number>(0);
   const lastCanvasRemountAtRef = useRef<number>(0);
   const lastSeqRef = useRef<number>(0);
+  const latestBackendFrameSeqRef = useRef<number>(0);
+  const checkWedgedFrameWsRef = useRef<(() => void) | null>(null);
+  const zeroFrameRelayFailoverHostRef = useRef<string | null>(null);
+  const zeroFrameRelayFailoverPromiseRef = useRef<{
+    hostId: string;
+    promise: Promise<boolean>;
+  } | null>(null);
+  const triggerZeroFrameRelayFailoverRef = useRef<
+    ((hostId: string, preferredTargetId?: string | null) => Promise<boolean>) | null
+  >(null);
   const renderedFramesInSessionRef = useRef<number>(0);
   const lastStageUserInputAtRef = useRef<number>(0);
   const h264CodecRef = useRef<H264CodecSupport | null>(null);
@@ -914,6 +942,8 @@ export default function App() {
   const nextTrackingIdRef = useRef<number>(1);
   const [streamStale, setStreamStale] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const hasFirstFrameRef = useRef<boolean>(false);
+  hasFirstFrameRef.current = hasFirstFrame;
   const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
   const [retainedStage, setRetainedStage] = useState<{
     host: ConnectedHostView;
@@ -1022,6 +1052,16 @@ export default function App() {
     totalBytes: number;
     targetId?: string;
     hostId?: string;
+    ageLabel?: string;
+  } | null>(null);
+  const [pendingLocalClipboardBanner, setPendingLocalClipboardBanner] = useState<{
+    files: LocalClipboardFileItem[];
+    totalBytes: number;
+    targetId?: string;
+    hostId?: string;
+    seq?: number;
+    fingerprint?: string;
+    ageLabel?: string;
   } | null>(null);
   const lastSyncedRemoteClipSeqRef = useRef<number>(0);
   const lastSyncedLocalClipSeqRef = useRef<number>(0);
@@ -1030,6 +1070,9 @@ export default function App() {
   const lastNativeDragHoverForwardAtRef = useRef<number>(0);
   const lastLocalClipboardTextRef = useRef<string>("");
   const lastPreSyncedClipFingerprintRef = useRef<string>("");
+  const lastSmartReconciledSigRef = useRef<string>("");
+  const smartReconcileInFlightRef = useRef<boolean>(false);
+  const lastStageBlurSnapshotRef = useRef<{ blurredAtMs: number; localSig: string } | null>(null);
   const pasteSyncInFlightRef = useRef<boolean>(false);
   const preSyncClipInFlightRef = useRef<boolean>(false);
   const autoClipboardRef = useRef<boolean>(autoClipboard);
@@ -1681,6 +1724,10 @@ export default function App() {
     });
     void listen<string>("navigate-main-section", (ev) => {
       if (ev.payload === "prompt-enable-hosting") {
+        setSettingsMenuRequest((prev) => ({
+          section: "security",
+          seq: prev.seq + 1,
+        }));
         setActiveSection("settings");
         setPendingEnableHostAction(() => () => {
           void remoteApi
@@ -1695,6 +1742,12 @@ export default function App() {
               showToast(String(e));
             });
         });
+      } else if (ev.payload === "settings-security") {
+        setSettingsMenuRequest((prev) => ({
+          section: "security",
+          seq: prev.seq + 1,
+        }));
+        setActiveSection("settings");
       } else if (
         ev.payload === "devices" ||
         ev.payload === "wall" ||
@@ -1928,8 +1981,22 @@ export default function App() {
       setRetainedStage((prev) => {
         if (!prev) return prev;
         const fresh = list.find((h) => h.host_id === prev.host.host_id);
-        if (!fresh || fresh.host_name === prev.host.host_name) return prev;
-        return { ...prev, host: { ...prev.host, host_name: fresh.host_name } };
+        if (!fresh) return prev;
+        const matchedTarget =
+          fresh.targets.find((tg) => tg.id === prev.target.id) ??
+          fresh.targets[0] ??
+          prev.target;
+        if (
+          fresh.host_name === prev.host.host_name &&
+          isSameJsonArray(fresh.targets, prev.host.targets) &&
+          matchedTarget.id === prev.target.id
+        ) {
+          return prev;
+        }
+        return {
+          host: { ...prev.host, host_name: fresh.host_name, targets: fresh.targets },
+          target: matchedTarget,
+        };
       });
 
       const liveIds = new Set(list.map((h) => h.host_id));
@@ -1996,14 +2063,44 @@ export default function App() {
     }
   }, [windowView.kind]);
 
+  const applyHostTargetsUpdate = useCallback(
+    (hostId: string, nextTargets: RemoteTargetSummary[]) => {
+      if (!hostId || !Array.isArray(nextTargets) || nextTargets.length === 0) return;
+      setHosts((prev) =>
+        prev.some((h) => h.host_id === hostId)
+          ? prev.map((h) => (h.host_id === hostId ? { ...h, targets: nextTargets } : h))
+          : prev
+      );
+      setRetainedStage((prev) => {
+        if (!prev || prev.host.host_id !== hostId) return prev;
+        const matched = nextTargets.find((tg) => tg.id === prev.target.id) ?? nextTargets[0];
+        return {
+          host: { ...prev.host, targets: nextTargets },
+          target: matched,
+        };
+      });
+      if (selectedHostIdRef.current === hostId) {
+        setSelectedTargetId((prevTargetId) =>
+          !prevTargetId || !nextTargets.some((tg) => tg.id === prevTargetId)
+            ? nextTargets[0].id
+            : prevTargetId
+        );
+      }
+    },
+    []
+  );
+
   const disconnectEventHandlersRef = useRef({ refreshHosts, showToast, t, windowView });
   disconnectEventHandlersRef.current = { refreshHosts, showToast, t, windowView };
 
   useEffect(() => {
+    let cancelled = false;
     let unlistenManualDisc: (() => void) | undefined;
     let unlistenKicked: (() => void) | undefined;
     let unlistenDropped: (() => void) | undefined;
+    let unlistenTargetsUpdated: (() => void) | undefined;
     void listen<{ host_id?: string }>("remote-host-transport-dropped", (ev) => {
+      if (cancelled) return;
       const hid = ev.payload?.host_id;
       if (!hid) return;
       if (
@@ -2015,9 +2112,14 @@ export default function App() {
       }
       void disconnectEventHandlersRef.current.refreshHosts();
     }).then((fn) => {
-      unlistenDropped = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenDropped = fn;
+      }
     });
     void listen<{ host_id?: string }>("remote-host-manually-disconnected", (ev) => {
+      if (cancelled) return;
       const hid = ev.payload?.host_id;
       if (!hid) return;
       const cur = disconnectEventHandlersRef.current;
@@ -2037,9 +2139,14 @@ export default function App() {
         void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
       }
     }).then((fn) => {
-      unlistenManualDisc = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenManualDisc = fn;
+      }
     });
     void listen<{ host_id?: string; reason?: string }>("remote-host-kicked-by-peer", (ev) => {
+      if (cancelled) return;
       const hid = ev.payload?.host_id;
       if (!hid) return;
       const cur = disconnectEventHandlersRef.current;
@@ -2062,17 +2169,53 @@ export default function App() {
         cur.showToast(cur.t("kuku.kickedByHostToast"));
       }
     }).then((fn) => {
-      unlistenKicked = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenKicked = fn;
+      }
+    });
+    void listen<{ host_id?: string; targets?: RemoteTargetSummary[] }>(
+      "remote-host-targets-updated",
+      (ev) => {
+        if (cancelled) return;
+        const hid = ev.payload?.host_id;
+        const nextTargets = ev.payload?.targets;
+        if (!hid || !Array.isArray(nextTargets) || nextTargets.length === 0) return;
+        applyHostTargetsUpdate(hid, nextTargets);
+      }
+    ).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenTargetsUpdated = fn;
+      }
     });
     return () => {
+      cancelled = true;
       unlistenDropped?.();
       unlistenManualDisc?.();
       unlistenKicked?.();
+      unlistenTargetsUpdated?.();
     };
-  }, []);
+  }, [applyHostTargetsUpdate]);
 
   useEffect(() => {
-    if (typeof window === "undefined" || isStandaloneSession || windowView.kind !== "main") return;
+    if (typeof window === "undefined") return;
+    if (isStandaloneSession) {
+      if (!selectedHostId) return;
+      const onStandaloneFocus = () => {
+        void remoteApi
+          .refreshHostTargets(selectedHostId)
+          .then((fresh) => {
+            applyHostTargetsUpdate(selectedHostId, fresh);
+          })
+          .catch(() => {});
+      };
+      window.addEventListener("focus", onStandaloneFocus);
+      return () => window.removeEventListener("focus", onStandaloneFocus);
+    }
+    if (windowView.kind !== "main") return;
     const onFocus = () => {
       void refreshHosts();
       void remoteApi
@@ -2096,7 +2239,7 @@ export default function App() {
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [refreshHosts]);
+  }, [applyHostTargetsUpdate, isStandaloneSession, refreshHosts, selectedHostId, windowView.kind]);
 
   useEffect(() => {
     if (
@@ -3329,6 +3472,15 @@ export default function App() {
 
   useEffect(() => {
     lastPreSyncedClipFingerprintRef.current = "";
+    lastSmartReconciledSigRef.current = "";
+    lastPushedClipSeqRef.current = 0;
+    lastSyncedRemoteClipSeqRef.current = 0;
+    lastSyncedLocalClipSeqRef.current = 0;
+    lastLocalClipboardTextRef.current = "";
+    remoteClipboardOwnedRef.current = false;
+    lastStageBlurSnapshotRef.current = null;
+    setPendingRemoteClipboardBanner(null);
+    setPendingLocalClipboardBanner(null);
   }, [activeHostId]);
 
   const trackCreatedVirtualDisplay = useCallback((hostId: string, targetId: string) => {
@@ -3847,41 +3999,7 @@ export default function App() {
           return;
         }
 
-        if (bundle.kind === "files" && bundle.files.length > 0) {
-          const hintBytes = bundle.files.reduce((acc, f) => acc + Math.max(0, f.sizeBytes), 0);
-          if (hintBytes > MAX_CONTEXT_MENU_CLIPBOARD_BYTES) {
-            lastPreSyncedClipFingerprintRef.current = fp;
-            return;
-          }
-          const rawLocalPaths = bundle.files.map((f) => f.localPath).filter(Boolean);
-          if (rawLocalPaths.length === 0) return;
-          const expanded = await remoteApi.expandLocalDropPaths(rawLocalPaths);
-          const expandedBytes = expanded.reduce((acc, it) => acc + Math.max(0, it.sizeBytes), 0);
-          if (expanded.length === 0 || expandedBytes > MAX_CONTEXT_MENU_CLIPBOARD_BYTES) {
-            lastPreSyncedClipFingerprintRef.current = fp;
-            return;
-          }
-          const batchDir = `@downloads/KuKuClipboard/presync-${bundle.seq || Date.now()}`;
-          const { topLevelRemotePaths } = await uploadBatchToRemote(
-            host,
-            target,
-            expanded,
-            batchDir,
-            false
-          );
-          if (topLevelRemotePaths.length > 0) {
-            await remoteApi.stageRemoteClipboardFiles(
-              target.id,
-              topLevelRemotePaths,
-              host.host_id
-            );
-            lastPreSyncedClipFingerprintRef.current = fp;
-            if (bundle.seq > 0) {
-              lastSyncedLocalClipSeqRef.current = bundle.seq;
-            }
-            remoteClipboardOwnedRef.current = false;
-          }
-        } else if (bundle.kind === "text" && bundle.text) {
+        if (bundle.kind === "text" && bundle.text) {
           const textBytes = new TextEncoder().encode(bundle.text).byteLength;
           if (textBytes <= MAX_CONTEXT_MENU_CLIPBOARD_BYTES) {
             lastPreSyncedClipFingerprintRef.current = fp;
@@ -3899,7 +4017,184 @@ export default function App() {
         preSyncClipInFlightRef.current = false;
       }
     },
-    [computeLocalClipFingerprint, uploadBatchToRemote]
+    [computeLocalClipFingerprint]
+  );
+
+  const reconcileSmartClipboard = useCallback(
+    async (hostArg?: ConnectedHostView | null, targetArg?: RemoteTargetSummary | null) => {
+      if (!autoClipboardRef.current) return;
+      const host = hostArg ?? activeHostObjRef.current;
+      const target = targetArg ?? activeTargetObjRef.current;
+      if (!host?.connected || !target) return;
+      if (target.capabilities?.transfer?.clipboard_sync === false) return;
+      if (
+        pasteSyncInFlightRef.current ||
+        preSyncClipInFlightRef.current ||
+        smartReconcileInFlightRef.current
+      ) {
+        return;
+      }
+
+      const isDesktopTg = Boolean(
+        target.capabilities.desktop ||
+          target.capabilities.node_kind === "windows_desktop" ||
+          target.capabilities.node_kind === "mac_os_desktop" ||
+          target.capabilities.node_kind === "linux_desktop"
+      );
+      const supportsFileClipboard = isDesktopTg && !isMobileClient();
+      const MAX_SMART_TEXT_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+      smartReconcileInFlightRef.current = true;
+      try {
+        const [localRes, remoteRes] = await Promise.allSettled([
+          remoteApi.readLocalClipboardBundle(true),
+          remoteApi.getRemoteClipboardBundle(target.id, host.host_id),
+        ]);
+        if (activeHostIdRef.current && activeHostIdRef.current !== host.host_id) {
+          return;
+        }
+        const local =
+          localRes.status === "fulfilled"
+            ? localRes.value
+            : { kind: "empty" as const, text: "", files: [], seq: 0 };
+        const remote =
+          remoteRes.status === "fulfilled"
+            ? remoteRes.value
+            : { kind: "empty", text: "", files: [], seq: 0 };
+
+        const nowMs = Date.now();
+        let inferredLocalAgeMs: number | null = null;
+        const blurSnap = lastStageBlurSnapshotRef.current;
+        if (blurSnap && (!local.updatedAtMs || local.updatedAtMs <= 0)) {
+          const curLocalSig = computeClipboardContentSignature(local);
+          if (curLocalSig !== "empty" && curLocalSig !== blurSnap.localSig) {
+            inferredLocalAgeMs = Math.max(0, nowMs - blurSnap.blurredAtMs);
+          }
+        }
+
+        const decision = evaluateSmartClipboardEntrySync({
+          enabled: autoClipboardRef.current,
+          windowMinutes: stageShortcutPrefsRef.current.smartClipboardWindowMinutes,
+          viewOnly: viewOnlyModeRef.current,
+          supportsFileClipboard,
+          local,
+          remote,
+          nowMs,
+          inferredLocalAgeMs,
+          lastReconciledSignature: lastSmartReconciledSigRef.current,
+        });
+
+        if (decision.action === "none") {
+          if (decision.reason === "already_equal" && decision.signature) {
+            lastSmartReconciledSigRef.current = decision.signature;
+            if (local.kind === "text" && local.text) {
+              lastLocalClipboardTextRef.current = local.text;
+            }
+            if (local.seq > 0) {
+              lastSyncedLocalClipSeqRef.current = local.seq;
+            }
+            if (remote.seq > 0) {
+              lastSyncedRemoteClipSeqRef.current = remote.seq;
+            }
+          }
+          return;
+        }
+
+        if (decision.action === "push_local_text") {
+          const textBytes = new TextEncoder().encode(decision.text).byteLength;
+          if (textBytes > MAX_SMART_TEXT_BYTES) {
+            return;
+          }
+          const fp = computeLocalClipFingerprint(host.host_id, local);
+          if (fp) {
+            lastPreSyncedClipFingerprintRef.current = fp;
+          }
+          lastSmartReconciledSigRef.current = decision.signature;
+          lastLocalClipboardTextRef.current = decision.text;
+          if (local.seq > 0) {
+            lastSyncedLocalClipSeqRef.current = local.seq;
+          }
+          remoteClipboardOwnedRef.current = false;
+          setPendingLocalClipboardBanner(null);
+          await remoteApi.setRemoteClipboard(host.host_id, target.id, decision.text);
+          const ageLabel = formatClipboardRelativeAge(decision.ageMs, tFuncRef.current);
+          showToast(
+            ageLabel
+              ? tFuncRef.current("stage.smartClipPushedEntryAgeToast", { age: ageLabel })
+              : tFuncRef.current("stage.smartClipPushedEntryToast")
+          );
+          return;
+        }
+
+        if (decision.action === "pull_remote_text") {
+          lastSmartReconciledSigRef.current = decision.signature;
+          lastLocalClipboardTextRef.current = decision.text;
+          if (remote.seq > 0) {
+            lastSyncedRemoteClipSeqRef.current = remote.seq;
+          }
+          remoteClipboardOwnedRef.current = true;
+          setPendingRemoteClipboardBanner(null);
+          const ok = await copyTextSafe(decision.text);
+          if (ok) {
+            void remoteApi
+              .readLocalClipboardBundle(false)
+              .then((b) => {
+                if (b.seq > 0) {
+                  lastLocalSeqAtRemoteCopyRef.current = b.seq;
+                  lastSyncedLocalClipSeqRef.current = b.seq;
+                }
+              })
+              .catch(() => {});
+            const ageLabel = formatClipboardRelativeAge(decision.ageMs, tFuncRef.current);
+            showToast(
+              ageLabel
+                ? tFuncRef.current("stage.smartClipPulledEntryAgeToast", { age: ageLabel })
+                : tFuncRef.current("stage.smartClipPulledEntryToast")
+            );
+          }
+          return;
+        }
+
+        if (decision.action === "prompt_local_files") {
+          lastSmartReconciledSigRef.current = decision.signature;
+          const ageLabel =
+            formatClipboardRelativeAge(decision.ageMs, tFuncRef.current) || undefined;
+          setPendingRemoteClipboardBanner(null);
+          setPendingLocalClipboardBanner({
+            files: decision.files,
+            totalBytes: decision.totalBytes,
+            targetId: target.id,
+            hostId: host.host_id,
+            seq: local.seq,
+            fingerprint: computeLocalClipFingerprint(host.host_id, local),
+            ageLabel,
+          });
+          return;
+        }
+
+        if (decision.action === "prompt_remote_files") {
+          lastSmartReconciledSigRef.current = decision.signature;
+          if (remote.seq > 0) {
+            lastSyncedRemoteClipSeqRef.current = remote.seq;
+          }
+          const ageLabel =
+            formatClipboardRelativeAge(decision.ageMs, tFuncRef.current) || undefined;
+          setPendingLocalClipboardBanner(null);
+          setPendingRemoteClipboardBanner({
+            files: decision.files,
+            totalBytes: decision.totalBytes,
+            targetId: target.id,
+            hostId: host.host_id,
+            ageLabel,
+          });
+        }
+      } catch {
+        // Non-blocking Smart Clipboard reconciliation
+      } finally {
+        smartReconcileInFlightRef.current = false;
+      }
+    },
+    [computeLocalClipFingerprint, showToast]
   );
 
   const syncLocalClipboardBeforePaste = useCallback(
@@ -3911,60 +4206,69 @@ export default function App() {
     ) => {
       if (pasteSyncInFlightRef.current) return;
       pasteSyncInFlightRef.current = true;
+      setPendingLocalClipboardBanner(null);
       let syncedFileCount = 0;
+      const isDesktopTg = Boolean(
+        target.capabilities.desktop ||
+          target.capabilities.node_kind === "windows_desktop" ||
+          target.capabilities.node_kind === "mac_os_desktop" ||
+          target.capabilities.node_kind === "linux_desktop"
+      );
       try {
-        const bundle = await remoteApi.readLocalClipboardBundle(true);
-        const fp = computeLocalClipFingerprint(host.host_id, bundle);
-        const alreadyPreSynced = Boolean(fp && fp === lastPreSyncedClipFingerprintRef.current);
-        const hasFreshLocalCopy =
-          !alreadyPreSynced &&
-          (bundle.seq > 0
-            ? bundle.seq !== lastSyncedLocalClipSeqRef.current &&
-              !(
-                remoteClipboardOwnedRef.current &&
-                bundle.seq === lastLocalSeqAtRemoteCopyRef.current
-              )
-            : bundle.kind === "text" &&
-              Boolean(bundle.text) &&
-              bundle.text !== lastLocalClipboardTextRef.current);
+        if (target.capabilities?.transfer?.clipboard_sync !== false) {
+          const bundle = await remoteApi.readLocalClipboardBundle(true);
+          const fp = computeLocalClipFingerprint(host.host_id, bundle);
+          const alreadyPreSynced = Boolean(fp && fp === lastPreSyncedClipFingerprintRef.current);
+          const hasFreshLocalCopy =
+            !alreadyPreSynced &&
+            (bundle.seq > 0
+              ? bundle.seq !== lastSyncedLocalClipSeqRef.current &&
+                !(
+                  remoteClipboardOwnedRef.current &&
+                  bundle.seq === lastLocalSeqAtRemoteCopyRef.current
+                )
+              : bundle.kind === "text" &&
+                Boolean(bundle.text) &&
+                bundle.text !== lastLocalClipboardTextRef.current);
 
-        if (hasFreshLocalCopy && bundle.kind === "files" && bundle.files.length > 0) {
-          const rawLocalPaths = bundle.files.map((f) => f.localPath).filter(Boolean);
-          const expanded = await remoteApi.expandLocalDropPaths(rawLocalPaths);
-          if (expanded.length > 0) {
-            const batchDir = `@downloads/KuKuClipboard/batch-${bundle.seq || Date.now()}`;
-            const { topLevelRemotePaths } = await uploadBatchToRemote(
-              host,
-              target,
-              expanded,
-              batchDir,
-              false
-            );
-            if (topLevelRemotePaths.length > 0) {
-              await remoteApi.stageRemoteClipboardFiles(
-                target.id,
-                topLevelRemotePaths,
-                host.host_id
+          if (isDesktopTg && hasFreshLocalCopy && bundle.kind === "files" && bundle.files.length > 0) {
+            const rawLocalPaths = bundle.files.map((f) => f.localPath).filter(Boolean);
+            const expanded = await remoteApi.expandLocalDropPaths(rawLocalPaths);
+            if (expanded.length > 0) {
+              const batchDir = `@downloads/KuKuClipboard/batch-${bundle.seq || Date.now()}`;
+              const { topLevelRemotePaths } = await uploadBatchToRemote(
+                host,
+                target,
+                expanded,
+                batchDir,
+                true
               );
-              if (fp) lastPreSyncedClipFingerprintRef.current = fp;
-              lastSyncedLocalClipSeqRef.current = bundle.seq;
-              remoteClipboardOwnedRef.current = false;
-              syncedFileCount = topLevelRemotePaths.length;
+              if (topLevelRemotePaths.length > 0) {
+                await remoteApi.stageRemoteClipboardFiles(
+                  target.id,
+                  topLevelRemotePaths,
+                  host.host_id
+                );
+                if (fp) lastPreSyncedClipFingerprintRef.current = fp;
+                lastSyncedLocalClipSeqRef.current = bundle.seq;
+                remoteClipboardOwnedRef.current = false;
+                syncedFileCount = topLevelRemotePaths.length;
+              }
             }
+          } else if (
+            hasFreshLocalCopy &&
+            bundle.kind === "text" &&
+            bundle.text &&
+            bundle.text !== lastLocalClipboardTextRef.current
+          ) {
+            if (fp) lastPreSyncedClipFingerprintRef.current = fp;
+            lastLocalClipboardTextRef.current = bundle.text;
+            if (bundle.seq > 0) {
+              lastSyncedLocalClipSeqRef.current = bundle.seq;
+            }
+            remoteClipboardOwnedRef.current = false;
+            await remoteApi.setRemoteClipboard(host.host_id, target.id, bundle.text);
           }
-        } else if (
-          hasFreshLocalCopy &&
-          bundle.kind === "text" &&
-          bundle.text &&
-          bundle.text !== lastLocalClipboardTextRef.current
-        ) {
-          if (fp) lastPreSyncedClipFingerprintRef.current = fp;
-          lastLocalClipboardTextRef.current = bundle.text;
-          if (bundle.seq > 0) {
-            lastSyncedLocalClipSeqRef.current = bundle.seq;
-          }
-          remoteClipboardOwnedRef.current = false;
-          await remoteApi.setRemoteClipboard(host.host_id, target.id, bundle.text);
         }
       } catch {
         // Proceed with remote paste chord even if local bundle read fails
@@ -3983,14 +4287,7 @@ export default function App() {
 
   const triggerRemoteClipboardPollAfterCopy = useCallback(
     (host: ConnectedHostView, target: RemoteTargetSummary) => {
-      remoteClipboardOwnedRef.current = true;
-      void remoteApi
-        .readLocalClipboardBundle(false)
-        .then((b) => {
-          lastLocalSeqAtRemoteCopyRef.current = b.seq;
-        })
-        .catch(() => {});
-
+      if (target.capabilities?.transfer?.clipboard_sync === false) return;
       const pollOnce = async (isRetry: boolean) => {
         try {
           if (activeHostIdRef.current !== host.host_id) return;
@@ -4005,6 +4302,7 @@ export default function App() {
             lastSyncedRemoteClipSeqRef.current = rb.seq;
           }
           if (rb.files.length > 0) {
+            remoteClipboardOwnedRef.current = true;
             const totalBytes = rb.files.reduce((acc, f) => acc + Math.max(0, f.sizeBytes), 0);
             if (!isMobileClient() && totalBytes <= 100 * 1024 * 1024) {
               const res = await remoteApi.syncRemoteClipboardFilesToLocal(
@@ -4027,8 +4325,18 @@ export default function App() {
               });
             }
           } else if (rb.text && autoClipboardRef.current) {
+            remoteClipboardOwnedRef.current = true;
             lastLocalClipboardTextRef.current = rb.text;
-            await remoteApi.writeLocalClipboardText(rb.text).catch(() => {});
+            await copyTextSafe(rb.text);
+            void remoteApi
+              .readLocalClipboardBundle(false)
+              .then((b) => {
+                if (b.seq > 0) {
+                  lastLocalSeqAtRemoteCopyRef.current = b.seq;
+                  lastSyncedLocalClipSeqRef.current = b.seq;
+                }
+              })
+              .catch(() => {});
           }
         } catch {
           // ignore transient clipboard poll error
@@ -4119,6 +4427,7 @@ export default function App() {
         paths,
         banner.hostId ?? activeHostIdRef.current
       );
+      remoteClipboardOwnedRef.current = true;
       if (res.seq > 0) {
         lastSyncedLocalClipSeqRef.current = res.seq;
         lastLocalSeqAtRemoteCopyRef.current = res.seq;
@@ -4129,6 +4438,49 @@ export default function App() {
       showToast(localizeRemoteError(err, tFuncRef.current));
     }
   }, [pendingRemoteClipboardBanner, showToast]);
+
+  const handleConfirmSyncLocalClipboard = useCallback(async () => {
+    const banner = pendingLocalClipboardBanner;
+    const host = activeHostObjRef.current;
+    const target = activeTargetObjRef.current;
+    if (!banner || !host?.connected || !target) return;
+    setPendingLocalClipboardBanner(null);
+    try {
+      const rawPaths = banner.files.map((f) => f.localPath).filter(Boolean);
+      if (rawPaths.length === 0) return;
+      const expanded = await remoteApi.expandLocalDropPaths(rawPaths);
+      if (expanded.length === 0) return;
+      const batchDir = `@downloads/KuKuClipboard/smart-${banner.seq || Date.now()}`;
+      const { topLevelRemotePaths } = await uploadBatchToRemote(
+        host,
+        target,
+        expanded,
+        batchDir,
+        true
+      );
+      if (topLevelRemotePaths.length > 0) {
+        await remoteApi.stageRemoteClipboardFiles(
+          target.id,
+          topLevelRemotePaths,
+          host.host_id
+        );
+        if (banner.fingerprint) {
+          lastPreSyncedClipFingerprintRef.current = banner.fingerprint;
+        }
+        if (banner.seq && banner.seq > 0) {
+          lastSyncedLocalClipSeqRef.current = banner.seq;
+        }
+        remoteClipboardOwnedRef.current = false;
+        showToast(
+          tFuncRef.current("stage.localClipboardAutoStaged", {
+            count: topLevelRemotePaths.length,
+          })
+        );
+      }
+    } catch (err) {
+      showToast(localizeRemoteError(err, tFuncRef.current));
+    }
+  }, [pendingLocalClipboardBanner, showToast, uploadBatchToRemote]);
   tFuncRef.current = t;
   const activeH264DecoderRef = useRef<HardwareH264StreamDecoder | null>(null);
   const preserveCanvasPixelsOnDisposeRef = useRef<boolean>(false);
@@ -4935,8 +5287,10 @@ export default function App() {
               (adaptedChordProbe.modifiers & targetPrimaryModMask) !== 0 &&
               (adaptedChordProbe.modifiers & ~targetPrimaryModMask) === 0
           ));
+      const canSyncClipboardTarget =
+        activeIsDesktop || targetNow.capabilities?.transfer?.clipboard_sync !== false;
       const isPasteChord =
-        activeIsDesktop && !e.repeat && effCode === "KeyV" && isPrimaryClipboardMod;
+        canSyncClipboardTarget && !e.repeat && effCode === "KeyV" && isPrimaryClipboardMod;
       if (isPasteChord) {
         e.preventDefault();
         lastStageUserInputAtRef.current = performance.now();
@@ -4944,7 +5298,7 @@ export default function App() {
         return;
       }
       const isCopyOrCutChord =
-        activeIsDesktop &&
+        canSyncClipboardTarget &&
         !e.repeat &&
         (effCode === "KeyC" || effCode === "KeyX") &&
         isPrimaryClipboardMod;
@@ -5198,6 +5552,29 @@ export default function App() {
             smartMacWinMap
           )
         : { usage: rawUsage, modifiers: rawMods };
+      const hwTargetPrimaryModMask =
+        targetNow.capabilities.node_kind === "mac_os_desktop" ? 0x88 : 0x11;
+      const hwIsPrimaryClipMod =
+        !alt &&
+        !shift &&
+        (((isLocalMacClient() && meta && !ctrl) || (ctrl && !meta)) ||
+          ((adapted.modifiers & hwTargetPrimaryModMask) !== 0 &&
+            (adapted.modifiers & ~hwTargetPrimaryModMask) === 0));
+      if (
+        down &&
+        !repeat &&
+        hwIsPrimaryClipMod &&
+        (activeIsDesktop || targetNow.capabilities?.transfer?.clipboard_sync !== false)
+      ) {
+        if (code === "KeyV") {
+          lastStageUserInputAtRef.current = performance.now();
+          void syncLocalClipboardBeforePaste(hostNow, targetNow, rawMods, true);
+          return;
+        }
+        if (code === "KeyC" || code === "KeyX") {
+          triggerRemoteClipboardPollAfterCopy(hostNow, targetNow);
+        }
+      }
       lastStageUserInputAtRef.current = performance.now();
       if (down) {
         if (!repeat && adapted.usage !== 0x39 && adapted.usage !== 0x47 && adapted.usage !== 0x53) {
@@ -5978,30 +6355,78 @@ export default function App() {
     streamShouldRun,
   ]);
 
-  // Pre-sync local clipboard to remote host on window focus when `autoClipboard` is active
+  // Smart Clipboard: automatically register host-side `auto_clipboard` & reconcile timestamps on stage entry / focus / visibility
   useEffect(() => {
-    if (!streamShouldRun || !activeIsDesktop || !activeHostConnected || !activeHostId) {
+    if (!streamShouldRun || !activeHostConnected || !activeHostId || !activeTargetId) {
       return;
     }
-    if (autoClipboard) {
-      void preSyncLocalClipboardForContextMenu();
+    const targetObj = activeTargetObjRef.current;
+    if (targetObj?.capabilities?.transfer?.clipboard_sync === false) {
+      return;
     }
-    const onStageWindowFocus = () => {
-      if (autoClipboardRef.current && !viewOnlyModeRef.current) {
-        void preSyncLocalClipboardForContextMenu();
+    void remoteApi
+      .setRemoteAutoClipboard(activeHostId, autoClipboard)
+      .catch(() => {});
+    if (autoClipboard) {
+      void reconcileSmartClipboard();
+    }
+
+    const captureBlurClipboardSnapshot = () => {
+      const blurredAtMs = Date.now();
+      lastStageBlurSnapshotRef.current = {
+        blurredAtMs,
+        localSig: lastStageBlurSnapshotRef.current?.localSig ?? "",
+      };
+      if (!isMobileClient()) {
+        void remoteApi
+          .readLocalClipboardBundle(true)
+          .then((b) => {
+            if (lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
+              lastStageBlurSnapshotRef.current = {
+                blurredAtMs,
+                localSig: computeClipboardContentSignature(b),
+              };
+            }
+          })
+          .catch(() => {});
       }
     };
+
+    const onStageWindowFocus = () => {
+      if (autoClipboardRef.current) {
+        void reconcileSmartClipboard();
+      }
+    };
+    const onStageWindowBlur = () => {
+      captureBlurClipboardSnapshot();
+    };
+    const onDocVisibilityChange = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "visible") {
+        if (autoClipboardRef.current) {
+          void reconcileSmartClipboard();
+        }
+      } else {
+        captureBlurClipboardSnapshot();
+      }
+    };
+
     window.addEventListener("focus", onStageWindowFocus);
+    window.addEventListener("blur", onStageWindowBlur);
+    document.addEventListener("visibilitychange", onDocVisibilityChange);
     return () => {
       window.removeEventListener("focus", onStageWindowFocus);
+      window.removeEventListener("blur", onStageWindowBlur);
+      document.removeEventListener("visibilitychange", onDocVisibilityChange);
     };
   }, [
     streamShouldRun,
-    activeIsDesktop,
     activeHostConnected,
     activeHostId,
+    activeTargetId,
     autoClipboard,
-    preSyncLocalClipboardForContextMenu,
+    stageShortcutPrefs.smartClipboardWindowMinutes,
+    reconcileSmartClipboard,
   ]);
 
   useEffect(() => {
@@ -6045,6 +6470,7 @@ export default function App() {
     prevStreamHostIdRef.current = activeHostId;
 
     lastSeqRef.current = 0;
+    latestBackendFrameSeqRef.current = 0;
     activePointersRef.current.clear();
     if (switchedHost) {
       activeStreamTargetIdInSessionRef.current = null;
@@ -6100,7 +6526,8 @@ export default function App() {
 
     let cancelled = false;
     let rafId = 0;
-    let pollTimer = 0;
+    let pollTimer: number | null = null;
+    let wsLaggingCheckTimer: number | null = null;
     let firstFrameWatchdogTimer = 0;
     let firstFrameRetryCount = 0;
     if (switchedHost) {
@@ -6115,6 +6542,10 @@ export default function App() {
     );
     let ws: WebSocket | null = null;
     let wsConnected = false;
+    let wsOpenedAtMs = 0;
+    let lastWsBinaryAtMs = 0;
+    let wsLaggingSinceMs = 0;
+    let wsWedgedRecoveryCount = 0;
     let pendingBuf: ArrayBuffer | null = null;
     let pendingVideoFrame: { frame: VideoFrame; w: number; h: number; seq: number } | null = null;
     let drawScheduled = false;
@@ -6182,6 +6613,39 @@ export default function App() {
         firstFrameWatchdogTimer = 0;
       }
     };
+    const maybeFailoverZeroFrameDirectP2p = (nowPerf: number): boolean => {
+      if (
+        cancelled ||
+        hasFirstFrameRef.current ||
+        renderedFramesInSessionRef.current > 0 ||
+        lastSeqRef.current > 0 ||
+        nowPerf - startedAt < 3200
+      ) {
+        return false;
+      }
+      const curHost = activeHostObjRef.current;
+      const curTransport = liveTransportKindRef.current ?? curHost?.transport_kind;
+      if (
+        !curHost?.connected ||
+        curHost.host_id !== activeHostId ||
+        curTransport !== "direct_p2p" ||
+        zeroFrameRelayFailoverHostRef.current === activeHostId ||
+        zeroFrameRelayFailoverPromiseRef.current?.hostId === activeHostId
+      ) {
+        return false;
+      }
+      zeroFrameRelayFailoverHostRef.current = activeHostId;
+      logDiag(
+        "warn",
+        "video.watchdog",
+        `zero-frame direct_p2p persisted ${Math.round(nowPerf - startedAt)}ms; auto-failing over to relay`
+      );
+      void triggerZeroFrameRelayFailoverRef.current?.(
+        activeHostId,
+        activeTargetIdRef.current
+      );
+      return true;
+    };
     const armFirstFrameWatchdog = (initialDelayMs = 280) => {
       if (cancelled || renderedFramesInSessionRef.current > 0 || firstFrameWatchdogTimer) return;
       const runFirstFrameCheck = () => {
@@ -6190,6 +6654,12 @@ export default function App() {
         const decodedSoFar = h264Decoder ? h264Decoder.getDecodedFrameCount() : 0;
         if (decodedSoFar > 0 && renderedFramesInSessionRef.current > 0) return;
         firstFrameRetryCount += 1;
+        if (
+          firstFrameRetryCount >= 9 &&
+          maybeFailoverZeroFrameDirectP2p(performance.now())
+        ) {
+          return;
+        }
         void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
         const curTid = activeTargetIdRef.current;
         if ((firstFrameRetryCount === 8 || firstFrameRetryCount === 16) && curTid) {
@@ -6696,9 +7166,11 @@ export default function App() {
 
     const scheduleFallbackPoll = (delayMs = 8) => {
       if (cancelled || wsConnected) return;
-      if (pollTimer) window.clearTimeout(pollTimer);
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
       pollTimer = window.setTimeout(() => {
-        pollTimer = 0;
+        pollTimer = null;
         if (cancelled || wsConnected || pollingBusy) return;
         pollingBusy = true;
         remoteApi
@@ -6735,7 +7207,7 @@ export default function App() {
     let wsReconnectTimer = 0;
     let wsReconnectAttempt = 0;
     const scheduleWsReconnect = () => {
-      if (cancelled || wsReconnectTimer || wsConnected) return;
+      if (cancelled || wsReconnectTimer || wsConnected || wsWedgedRecoveryCount > 2) return;
       const delay = wsReconnectAttempt === 0 ? 220 : wsReconnectAttempt === 1 ? 550 : 1200;
       wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 6);
       wsReconnectTimer = window.setTimeout(() => {
@@ -6745,6 +7217,77 @@ export default function App() {
         }
       }, delay);
     };
+
+    const closeWedgedFrameSocket = (reason: string) => {
+      if (cancelled) return;
+      wsConnected = false;
+      wsLaggingSinceMs = 0;
+      wsOpenedAtMs = 0;
+      if (wsLaggingCheckTimer !== null) {
+        window.clearTimeout(wsLaggingCheckTimer);
+        wsLaggingCheckTimer = null;
+      }
+      const staleSocket = ws;
+      ws = null;
+      if (staleSocket) {
+        remoteApi.unregisterLiveFrameSocket(activeHostId, staleSocket);
+        staleSocket.onclose = null;
+        staleSocket.onerror = null;
+        staleSocket.onmessage = null;
+        try {
+          staleSocket.close();
+        } catch {
+          // ignore
+        }
+      }
+      wsWedgedRecoveryCount += 1;
+      logDiag("warn", "video.frame_ws", reason);
+      scheduleFallbackPoll(16);
+      scheduleWsReconnect();
+    };
+
+    const checkWedgedFrameWs = () => {
+      if (cancelled) return;
+      const now = performance.now();
+      const backendSeq = latestBackendFrameSeqRef.current;
+      if (wsConnected) {
+        if (backendSeq > lastSeqRef.current) {
+          if (lastWsBinaryAtMs > 0 && now - lastWsBinaryAtMs > 1400) {
+            if (
+              lastSeqRef.current === 0 ||
+              (wsLaggingSinceMs > 0 && now - wsLaggingSinceMs >= 300)
+            ) {
+              closeWedgedFrameSocket(
+                `frame_ws stalled (${Math.round(now - lastWsBinaryAtMs)}ms silent, backendSeq=${backendSeq} > localSeq=${lastSeqRef.current}); falling back to IPC poll`
+              );
+              return;
+            }
+          }
+          if (wsLaggingSinceMs === 0) {
+            wsLaggingSinceMs = now;
+            if (wsLaggingCheckTimer === null) {
+              wsLaggingCheckTimer = window.setTimeout(() => {
+                wsLaggingCheckTimer = null;
+                checkWedgedFrameWs();
+              }, 350);
+            }
+          }
+        } else {
+          wsLaggingSinceMs = 0;
+        }
+      } else if (
+        ws !== null &&
+        wsOpenedAtMs > 0 &&
+        lastWsBinaryAtMs === 0 &&
+        backendSeq > 0 &&
+        now - wsOpenedAtMs > 2200
+      ) {
+        closeWedgedFrameSocket(
+          `frame_ws opened ${Math.round(now - wsOpenedAtMs)}ms ago with 0 binary packets (backendSeq=${backendSeq}); keeping IPC poll`
+        );
+      }
+    };
+    checkWedgedFrameWsRef.current = checkWedgedFrameWs;
 
     const connectWs = async () => {
       try {
@@ -6768,31 +7311,45 @@ export default function App() {
         }
         socket.binaryType = "arraybuffer";
         ws = socket;
+        wsOpenedAtMs = 0;
+        lastWsBinaryAtMs = 0;
+        wsLaggingSinceMs = 0;
 
         socket.onopen = () => {
           if (cancelled || ws !== socket) {
             socket.close();
             return;
           }
+          wsOpenedAtMs = performance.now();
           if (authTicket) {
             socket.send(JSON.stringify({ op: "auth", ticket: authTicket }));
           }
-          wsConnected = true;
-          wsReconnectAttempt = 0;
           if (wsReconnectTimer) {
             window.clearTimeout(wsReconnectTimer);
             wsReconnectTimer = 0;
           }
-          remoteApi.registerLiveFrameSocket(activeHostId, socket);
           armFirstFrameWatchdog(280);
-          if (pollTimer) {
-            window.clearTimeout(pollTimer);
-            pollTimer = 0;
-          }
         };
 
         socket.onmessage = (ev) => {
           if (ev.data instanceof ArrayBuffer) {
+            if (ev.data.byteLength > 0) {
+              lastWsBinaryAtMs = performance.now();
+              wsLaggingSinceMs = 0;
+              if (!wsConnected && ws === socket && !cancelled) {
+                wsConnected = true;
+                wsReconnectAttempt = 0;
+                if (wsReconnectTimer) {
+                  window.clearTimeout(wsReconnectTimer);
+                  wsReconnectTimer = 0;
+                }
+                remoteApi.registerLiveFrameSocket(activeHostId, socket);
+                if (pollTimer !== null) {
+                  window.clearTimeout(pollTimer);
+                  pollTimer = null;
+                }
+              }
+            }
             enqueueBuffer(ev.data);
           }
         };
@@ -6845,6 +7402,7 @@ export default function App() {
         return;
       }
       if (lastSeqRef.current > 0) {
+        checkWedgedFrameWs();
         if (now - lastFrameAt > 1300) {
           setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
           liveTelemetryRef.current.rxKbps = 0;
@@ -6919,8 +7477,17 @@ export default function App() {
             midSessionStallStreak = 0;
           }
         }
-      } else if (now - startedAt > 4500) {
-        setStreamStale(true);
+      } else {
+        checkWedgedFrameWs();
+        if (now - startedAt >= 3200) {
+          maybeFailoverZeroFrameDirectP2p(now);
+        }
+        if (
+          now - startedAt > 4500 &&
+          zeroFrameRelayFailoverPromiseRef.current?.hostId !== activeHostId
+        ) {
+          setStreamStale(true);
+        }
       }
     }, 1000);
 
@@ -7053,7 +7620,17 @@ export default function App() {
       window.removeEventListener("beforeunload", handleWindowUnload);
       clearFirstFrameWatchdog();
       window.clearInterval(watchdog);
-      if (pollTimer) window.clearTimeout(pollTimer);
+      if (checkWedgedFrameWsRef.current === checkWedgedFrameWs) {
+        checkWedgedFrameWsRef.current = null;
+      }
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (wsLaggingCheckTimer !== null) {
+        window.clearTimeout(wsLaggingCheckTimer);
+        wsLaggingCheckTimer = null;
+      }
       if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
       if (rafId) cancelAnimationFrame(rafId);
       if (ws) {
@@ -8555,9 +9132,138 @@ export default function App() {
     liveTransportKindRef.current = activeHostTransport;
   }, [activeHostId, activeHostTransport]);
 
+  useEffect(() => {
+    if (
+      !selectedHostId ||
+      !activeHostConnected ||
+      (zeroFrameRelayFailoverHostRef.current &&
+        zeroFrameRelayFailoverHostRef.current !== selectedHostId)
+    ) {
+      zeroFrameRelayFailoverHostRef.current = null;
+    }
+  }, [selectedHostId, activeHostConnected]);
+
+  const triggerZeroFrameRelayFailover = useCallback(
+    (hostId: string, preferredTargetId?: string | null): Promise<boolean> => {
+      if (!hostId) return Promise.resolve(false);
+      if (zeroFrameRelayFailoverPromiseRef.current?.hostId === hostId) {
+        return zeroFrameRelayFailoverPromiseRef.current.promise;
+      }
+      zeroFrameRelayFailoverHostRef.current = hostId;
+      const curHost = activeHostObjRef.current;
+      const savedPin =
+        (curHost?.host_id === hostId && curHost.addr
+          ? savedAddrPinsRef.current.get(curHost.addr)
+          : undefined) ??
+        (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
+
+      const promise = remoteApi
+        .reconnectHostViaRelay(hostId, savedPin)
+        .then(async (nextView) => {
+          if (!nextView || !nextView.connected) {
+            return false;
+          }
+          if (nextView.transport_kind) {
+            liveTransportKindRef.current = nextView.transport_kind;
+          }
+          setHosts((prev) => {
+            const idx = prev.findIndex((h) => h.host_id === nextView.host_id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = nextView;
+              return next;
+            }
+            return [...prev, nextView];
+          });
+          const resolvedTarget =
+            (preferredTargetId
+              ? nextView.targets.find((tg) => tg.id === preferredTargetId)
+              : undefined) ??
+            (activeTargetIdRef.current
+              ? nextView.targets.find((tg) => tg.id === activeTargetIdRef.current)
+              : undefined) ??
+            nextView.targets[0] ??
+            activeTargetObjRef.current;
+          if (resolvedTarget) {
+            setRetainedStage((prev) =>
+              prev && prev.host.host_id === nextView.host_id
+                ? { host: nextView, target: resolvedTarget }
+                : prev
+            );
+          }
+          const tid = resolvedTarget?.id ?? preferredTargetId ?? activeTargetIdRef.current;
+          if (tid) {
+            const qCfg = latestQualityConfigRef.current;
+            const rawFps = Math.max(
+              15,
+              qCfg.targetStreamFps ||
+                resolvedTarget?.refresh_rate ||
+                activeTargetRefreshRef.current ||
+                60
+            );
+            const reqFps =
+              qCfg.userStreamFps == null
+                ? Math.min(rawFps, (nextView.rtt_ms ?? 0) >= 150 ? 30 : 60)
+                : rawFps;
+            const isAndroidOrWin =
+              typeof navigator !== "undefined" &&
+              /(?:Android|Windows)/i.test(navigator.userAgent);
+            const preferH264 = Boolean(
+              h264CodecRef.current && !h264RuntimeFailedRef.current
+            );
+            const preferHevc = Boolean(
+              !isAndroidOrWin &&
+                preferH264 &&
+                h264CodecRef.current?.hevcCodec &&
+                !hevcRuntimeFailedRef.current
+            );
+            subscribedHostInWindowRef.current = nextView.host_id;
+            activeStreamTargetIdInSessionRef.current = tid;
+            lastSeqRef.current = 0;
+            latestBackendFrameSeqRef.current = 0;
+            activeH264DecoderRef.current?.resetForResubscribe();
+            await remoteApi
+              .subscribeRemoteStream(
+                nextView.host_id,
+                tid,
+                reqFps,
+                preferH264,
+                preferHevc,
+                isDedicatedSlotWindowRef.current
+              )
+              .catch(() => {});
+          }
+          setStreamStale(false);
+          setStreamReconnectNonce((n) => n + 1);
+          return true;
+        })
+        .catch((err) => {
+          logDiag(
+            "warn",
+            "video.failover",
+            `zero-frame direct_p2p -> relay failover rejected: ${err instanceof Error ? err.message : String(err)}`
+          );
+          return false;
+        })
+        .finally(() => {
+          if (zeroFrameRelayFailoverPromiseRef.current?.promise === promise) {
+            zeroFrameRelayFailoverPromiseRef.current = null;
+          }
+        });
+
+      zeroFrameRelayFailoverPromiseRef.current = { hostId, promise };
+      return promise;
+    },
+    []
+  );
+  triggerZeroFrameRelayFailoverRef.current = triggerZeroFrameRelayFailover;
+
   const triggerSilentDirectUpgrade = useCallback(
     (nicChanged: boolean) => {
       if (!activeHostId || !activeHostConnected || stageReconnectingBusyRef.current) {
+        return;
+      }
+      if (!nicChanged && zeroFrameRelayFailoverHostRef.current === activeHostId) {
         return;
       }
       if (!nicChanged && liveTransportKindRef.current === "direct_p2p") {
@@ -8658,6 +9364,7 @@ export default function App() {
   const lastTargetsHashRef = useRef(0);
   useEffect(() => {
     lastTargetsHashRef.current = 0;
+    latestBackendFrameSeqRef.current = 0;
   }, [activeHostId]);
   useEffect(() => {
     if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
@@ -8668,6 +9375,10 @@ export default function App() {
         .pollRemoteLiveMeta(activeHostId, lastPushedClipSeqRef.current)
         .then((meta) => {
           if (cancelled) return;
+          latestBackendFrameSeqRef.current = meta.latest_frame_seq ?? 0;
+          if (latestBackendFrameSeqRef.current > lastSeqRef.current) {
+            checkWedgedFrameWsRef.current?.();
+          }
           if (meta.transport_kind) {
             liveTransportKindRef.current = meta.transport_kind;
           }
@@ -8675,6 +9386,7 @@ export default function App() {
             const prevHash = lastLocalNicHashRef.current;
             lastLocalNicHashRef.current = meta.local_nic_hash;
             if (prevHash !== 0 && prevHash !== meta.local_nic_hash) {
+              zeroFrameRelayFailoverHostRef.current = null;
               setSilentUpgradeEpoch((n) => n + 1);
               triggerSilentDirectUpgradeRef.current?.(true);
             }
@@ -8769,18 +9481,22 @@ export default function App() {
             meta.clipboard_seq > lastPushedClipSeqRef.current
           ) {
             lastPushedClipSeqRef.current = meta.clipboard_seq;
-            lastLocalClipboardTextRef.current = meta.clipboard_text;
-            remoteClipboardOwnedRef.current = true;
-            setQuickTextInput(meta.clipboard_text);
-            void copyTextSafe(meta.clipboard_text).then(() => {
-              void remoteApi
-                .readLocalClipboardBundle(false)
-                .then((b) => {
-                  lastLocalSeqAtRemoteCopyRef.current = b.seq;
-                })
-                .catch(() => {});
-            });
-            showToast(t("stage.autoClipSyncedToast"));
+            if (meta.clipboard_text !== lastLocalClipboardTextRef.current) {
+              lastLocalClipboardTextRef.current = meta.clipboard_text;
+              remoteClipboardOwnedRef.current = true;
+              void copyTextSafe(meta.clipboard_text).then(() => {
+                void remoteApi
+                  .readLocalClipboardBundle(false)
+                  .then((b) => {
+                    if (b.seq > 0) {
+                      lastLocalSeqAtRemoteCopyRef.current = b.seq;
+                      lastSyncedLocalClipSeqRef.current = b.seq;
+                    }
+                  })
+                  .catch(() => {});
+              });
+              showToast(t("stage.autoClipSyncedToast"));
+            }
           }
         })
         .catch(() => {
@@ -9283,13 +9999,17 @@ export default function App() {
   }, [activeIsDesktop, enterRelativeMouseLock, exitRelativeMouseLock]);
 
   const handleToggleAutoClipboard = useCallback(() => {
-    const next = !autoClipboard;
-    setAutoClipboard(next);
+    const next = !stageShortcutPrefsRef.current.smartClipboardEnabled;
+    const nextPrefs = saveStageShortcutPreferences({
+      ...stageShortcutPrefsRef.current,
+      smartClipboardEnabled: next,
+    });
+    setStageShortcutPrefs(nextPrefs);
     if (!activeHost) return;
     void remoteApi
       .setRemoteAutoClipboard(activeHost.host_id, next)
       .catch((err) => showToast(String(err)));
-  }, [activeHost, autoClipboard, showToast]);
+  }, [activeHost, showToast]);
 
   const handleSendKeyCombo = useCallback(
     (combo: string) => {
@@ -9297,11 +10017,27 @@ export default function App() {
       if (!viewOnlyModeRef.current) {
         lastStageUserInputAtRef.current = performance.now();
       }
+      const normalized = combo.trim().toLowerCase();
+      if (normalized === "paste" && !viewOnlyModeRef.current) {
+        const pasteMods =
+          activeTarget.capabilities.node_kind === "mac_os_desktop" ? 0x08 : 0x01;
+        void syncLocalClipboardBeforePaste(activeHost, activeTarget, pasteMods, true);
+        return;
+      }
+      if ((normalized === "copy" || normalized === "cut") && !viewOnlyModeRef.current) {
+        triggerRemoteClipboardPollAfterCopy(activeHost, activeTarget);
+      }
       void remoteApi
         .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, combo)
         .catch((err) => showToast(String(err)));
     },
-    [activeHost, activeTarget, showToast]
+    [
+      activeHost,
+      activeTarget,
+      showToast,
+      syncLocalClipboardBeforePaste,
+      triggerRemoteClipboardPollAfterCopy,
+    ]
   );
 
   const handleDesktopRightClick = useCallback(() => {
@@ -9564,14 +10300,26 @@ export default function App() {
     }));
   };
 
-  const openSettings = () => {
+  const openSettings = (
+    targetMenu?: SettingsMenuSection,
+    opts?: { toggleIfActive?: boolean }
+  ) => {
     if (isMobileClient()) {
       setActiveSection("settings");
       return;
     }
-    void remoteApi.openSettingsWindow(t("mobile.aboutAndSecurity")).catch(() => {
-      setActiveSection("settings");
-    });
+    const validMenu = typeof targetMenu === "string" ? targetMenu : undefined;
+    if (validMenu) {
+      setSettingsMenuRequest((prev) => ({
+        section: validMenu,
+        seq: prev.seq + 1,
+      }));
+    }
+    if (activeSection === "settings" && opts?.toggleIfActive && !validMenu) {
+      setActiveSection(prevNonSettingsSectionRef.current || "devices");
+      return;
+    }
+    setActiveSection("settings");
   };
 
   const handleToggleWallPin = useCallback(
@@ -9731,6 +10479,9 @@ export default function App() {
       setCssRotated90(0);
       setStageReconnectStatus(null);
       setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
+      if (zeroFrameRelayFailoverHostRef.current === hostId) {
+        zeroFrameRelayFailoverHostRef.current = null;
+      }
       manualDisconnectIdsRef.current.add(hostId);
       knownConnectedRef.current.delete(hostId);
       pendingReconnectRef.current.delete(hostId);
@@ -10174,6 +10925,7 @@ export default function App() {
               effectiveHostId
             )
             .then((res) => {
+              remoteClipboardOwnedRef.current = true;
               if (res.seq > 0) {
                 lastSyncedLocalClipSeqRef.current = res.seq;
                 lastLocalSeqAtRemoteCopyRef.current = res.seq;
@@ -10546,17 +11298,15 @@ export default function App() {
       }}
       remoteAudioEnabled={remoteAudioEnabled}
       onToggleRemoteAudio={() => {
-        setRemoteAudioEnabled((prev) => {
-          const next = !prev;
-          remoteAudioEnabledRef.current = next;
-          activeAudioPlayerRef.current?.setEnabled(next);
-          try {
-            window.localStorage.setItem("kuku.remote.audioEnabled.v1", next ? "1" : "0");
-          } catch {
-            // ignore
-          }
-          return next;
-        });
+        const next = !remoteAudioEnabledRef.current;
+        remoteAudioEnabledRef.current = next;
+        activeAudioPlayerRef.current?.setEnabled(next);
+        setRemoteAudioEnabled(next);
+        try {
+          window.localStorage.setItem("kuku.remote.audioEnabled.v1", next ? "1" : "0");
+        } catch {
+          // ignore
+        }
       }}
       hostMuted={hostMuted}
       onToggleHostMuted={() => {
@@ -10734,19 +11484,33 @@ export default function App() {
             h264CodecRef.current?.hevcCodec &&
             !hevcRuntimeFailedRef.current
         );
-        subscribedHostInWindowRef.current = targetHostId;
-        activeStreamTargetIdInSessionRef.current = targetId;
-        void remoteApi
-          .subscribeRemoteStream(
-            targetHostId,
-            targetId,
-            targetFps,
-            preferH264,
-            preferHevc,
-            isDedicatedSlotWindow
-          )
-          .then(() => setStreamReconnectNonce((n) => n + 1))
-          .catch((err) => showToast(localizeRemoteError(err, t)));
+        const resubscribeExisting = () => {
+          subscribedHostInWindowRef.current = targetHostId;
+          activeStreamTargetIdInSessionRef.current = targetId;
+          void remoteApi
+            .subscribeRemoteStream(
+              targetHostId,
+              targetId,
+              targetFps,
+              preferH264,
+              preferHevc,
+              isDedicatedSlotWindow
+            )
+            .then(() => setStreamReconnectNonce((n) => n + 1))
+            .catch((err) => showToast(localizeRemoteError(err, t)));
+        };
+        if (
+          activeHost.transport_kind === "direct_p2p" &&
+          (!hasFirstFrame || lastSeqRef.current === 0)
+        ) {
+          void triggerZeroFrameRelayFailover(targetHostId, targetId).then((switched) => {
+            if (!switched) {
+              resubscribeExisting();
+            }
+          });
+          return;
+        }
+        resubscribeExisting();
       }}
       streamReconnectNonce={streamReconnectNonce}
       reconnectStatus={stageReconnectStatus}
@@ -10768,14 +11532,16 @@ export default function App() {
         if (!activeHost) return;
         const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
         const sendText = async () => {
-          let txt = quickTextInput;
+          let txt = await pasteTextSafe();
           if (!txt) {
-            txt = await pasteTextSafe();
+            txt = quickTextInput;
           }
           if (!txt) {
             showToast(t("stage.clipEmpty"));
             return;
           }
+          lastLocalClipboardTextRef.current = txt;
+          remoteClipboardOwnedRef.current = false;
           await remoteApi.setRemoteClipboard(activeHost.host_id, tid, txt);
           showToast(t("stage.clipPushed"));
         };
@@ -10791,8 +11557,19 @@ export default function App() {
               showToast(t("stage.clipEmpty"));
               return;
             }
-            setQuickTextInput(txt);
-            void copyTextSafe(txt);
+            lastLocalClipboardTextRef.current = txt;
+            remoteClipboardOwnedRef.current = true;
+            void copyTextSafe(txt).then(() => {
+              void remoteApi
+                .readLocalClipboardBundle(false)
+                .then((b) => {
+                  if (b.seq > 0) {
+                    lastLocalSeqAtRemoteCopyRef.current = b.seq;
+                    lastSyncedLocalClipSeqRef.current = b.seq;
+                  }
+                })
+                .catch(() => {});
+            });
             showToast(t("stage.clipPulled", { count: txt.length }));
           })
           .catch((err) => showToast(localizeRemoteError(err, t)));
@@ -10958,6 +11735,11 @@ export default function App() {
         void handleConfirmSyncRemoteClipboard();
       }}
       onDismissRemoteClipboardBanner={() => setPendingRemoteClipboardBanner(null)}
+      pendingLocalClipboardBanner={pendingLocalClipboardBanner}
+      onConfirmSyncLocalClipboard={() => {
+        void handleConfirmSyncLocalClipboard();
+      }}
+      onDismissLocalClipboardBanner={() => setPendingLocalClipboardBanner(null)}
       onPasteLocalBundleToRemote={() => {
         if (!activeHost || !activeTarget) return;
         const pasteMods = activeTarget.capabilities.node_kind === "mac_os_desktop" ? 0x08 : 0x01;
@@ -10970,6 +11752,13 @@ export default function App() {
     <SettingsCenterView
       t={t}
       isMobile={isMobileUi}
+      initialMenuSection={!isMobileUi ? settingsMenuRequest.section : undefined}
+      initialMenuSeq={!isMobileUi ? settingsMenuRequest.seq : undefined}
+      onCloseSettings={
+        !isMobileUi && windowView.kind === "main"
+          ? () => setActiveSection(prevNonSettingsSectionRef.current || "devices")
+          : undefined
+      }
       account={account}
       policy={policy}
       flavorInfo={flavorInfo}
@@ -12973,7 +13762,7 @@ export default function App() {
             setAboutInitialTab("about");
             setAboutModalOpen(true);
           }}
-          onOpenAnnouncements={openSettings}
+          onOpenAnnouncements={() => openSettings("announcements")}
           onStartControlWithRecording={(hostId, target) => {
             try {
               window.localStorage.setItem("kuku-remote-next-record", String(Date.now()));
@@ -13034,7 +13823,7 @@ export default function App() {
             setAuthMode(mode);
             setAccountModalOpen(true);
           }}
-          onOpenSettings={openSettings}
+          onOpenSettings={(section, opts) => openSettings(section, opts)}
           onOpenFeedback={() => {
             setAboutInitialCategory(undefined);
             setAboutInitialTab("feedback");
@@ -13113,7 +13902,10 @@ export default function App() {
           onRefreshHostTargets={(hostId) => {
             void remoteApi
               .refreshHostTargets(hostId)
-              .then(refreshHosts)
+              .then((fresh) => {
+                applyHostTargetsUpdate(hostId, fresh);
+                return refreshHosts();
+              })
               .catch((e) => {
                 showToast(String(e));
                 void refreshHosts();
@@ -13131,7 +13923,7 @@ export default function App() {
                   })
                   .catch((e) => {
                     showToast(String(e));
-                    openSettings();
+                    openSettings("security");
                   });
               });
             } else {

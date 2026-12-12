@@ -684,6 +684,7 @@ pub async fn confirm_qr_login_uri(
                     wan_addrs: Vec::new(),
                     requires_pin: false,
                     targets: Vec::new(),
+                    ext: kuku_proto::KrpExtBag::new(),
                 };
                 let _ = cli.register_mesh_device_http(&tok, &reg).await;
                 let (minted_lease, fresh_name, fresh_avatar, fresh_policy) = match cli
