@@ -101,6 +101,33 @@ fn bilinear_center_sample_coord(dst_idx: usize, src_len: usize, dst_len: usize) 
 
 #[cfg(any(target_os = "windows", test))]
 #[inline]
+fn blend_adjacent_rgba_groups<const SRC: usize, const DST: usize>(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
+    wy: u32,
+    weights: [u32; DST],
+) {
+    // For N+1 -> N, output i always interpolates input i and i+1 in its group.
+    // Constant group sizes let the compiler unroll the loop without x-map lookups.
+    for ((top, bottom), out) in row0
+        .as_chunks::<SRC>().0.iter()
+        .zip(row1.as_chunks::<SRC>().0)
+        .zip(dst.as_chunks_mut::<DST>().0)
+    {
+        for (i, x) in weights.iter().copied().enumerate() {
+            for c in 0..3 {
+                let a = u32::from(top[i][c]) * (256 - x) + u32::from(top[i + 1][c]) * x;
+                let b = u32::from(bottom[i][c]) * (256 - x) + u32::from(bottom[i + 1][c]) * x;
+                out[i][c] = ((a * (256 - wy) + b * wy + 32_768) >> 16) as u8;
+            }
+            out[i][3] = 255;
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
 fn blend_rgba_bilinear_scanline(
     sx0: &[usize],
     sx1: &[usize],
@@ -130,6 +157,18 @@ fn blend_rgba_bilinear_scanline(
             out_px[3] = 255;
         }
         return;
+    }
+
+    // Exact horizontal phases from bilinear_center_sample_coord. Vertical
+    // weights remain independent, including when the output height is rounded.
+    let top = row0.as_chunks::<4>().0;
+    let bottom = row1.as_chunks::<4>().0;
+    let dst = dst_row.as_chunks_mut::<4>().0;
+    if top.len() * 2 == dst.len() * 3 {
+        return blend_adjacent_rgba_groups::<3, 2>(top, bottom, dst, wy, [64, 192]);
+    }
+    if top.len() * 3 == dst.len() * 4 {
+        return blend_adjacent_rgba_groups::<4, 3>(top, bottom, dst, wy, [42, 128, 213]);
     }
 
     let inv_wy = 256 - wy;
@@ -323,8 +362,8 @@ impl RgbaBilinearRowScaler {
                     &self.sx0,
                     &self.sx1,
                     &self.wx,
-                    row0,
-                    row1,
+                    &row0[..src_row_rgba_bytes],
+                    &row1[..src_row_rgba_bytes],
                     wy,
                     dst_row,
                 );
@@ -4101,6 +4140,45 @@ mod cross_platform_h264_tests {
         assert_eq!(compute_scaled_even_dims(17, 19, 0), (16, 18));
         let (max_w, max_h) = compute_scaled_even_dims(u32::MAX, u32::MAX, u32::MAX);
         assert_eq!((max_w, max_h), (4096, 4096));
+    }
+
+    #[test]
+    fn rgba_bilinear_groups_match_center_samples_across_resolution_changes() {
+        let mut scaler = RgbaBilinearRowScaler::new();
+        // Reuse larger scratch rows, including for a near miss with the same
+        // output width. Only the current source width determines the phases.
+        for (sw, sh, dw, dh) in [
+            (96, 36, 64, 24),
+            (95, 36, 64, 24),
+            (80, 32, 60, 24),
+            (72, 31, 54, 28),
+            (60, 31, 40, 23),
+        ] {
+            let mut src = vec![0u8; sw * sh * 4];
+            for (i, byte) in src.iter_mut().enumerate() {
+                *byte = ((i * 73) ^ (i >> 3) ^ (i >> 7)) as u8;
+            }
+            let mut dst = vec![0u8; dw * dh * 4];
+            scaler.scale_rows_into(
+                (sw as u32, sh as u32),
+                (dw as u32, dh as u32),
+                &mut dst,
+                |y, row| row.copy_from_slice(&src[y * sw * 4..(y + 1) * sw * 4]),
+            );
+            for (i, out) in dst.as_chunks::<4>().0.iter().enumerate() {
+                let (x0, x1, wx) = bilinear_center_sample_coord(i % dw, sw, dw);
+                let (y0, y1, wy) = bilinear_center_sample_coord(i / dw, sh, dh);
+                for (c, &actual) in out[..3].iter().enumerate() {
+                    let sample = |x: usize, y: usize| u32::from(src[(y * sw + x) * 4 + c]);
+                    let sum = sample(x0, y0) * (256 - wx) * (256 - wy)
+                        + sample(x1, y0) * wx * (256 - wy)
+                        + sample(x0, y1) * (256 - wx) * wy
+                        + sample(x1, y1) * wx * wy;
+                    assert_eq!(actual, ((sum + 32_768) >> 16) as u8);
+                }
+                assert_eq!(out[3], 255);
+            }
+        }
     }
 
     #[test]

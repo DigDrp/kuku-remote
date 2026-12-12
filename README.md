@@ -1,5 +1,9 @@
 # KuKu Remote (`kuku-remote`)
 
+> **Unofficial Windows scaling fork** · [测试结果与复测步骤](./tools/windows-scaling/README.md) · [Upstream](https://github.com/kukuvm/kuku-remote)
+>
+> This fork optimizes pixel conversion and downscaling on Windows hosts. The benchmark measures mapped D3D11 frames and checks the output against upstream. Download links and release badges below belong to the upstream project.
+
 [![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
 [![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)

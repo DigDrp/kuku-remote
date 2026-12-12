@@ -1,0 +1,23 @@
+Initial run
+BGRA 3840x2160 -> 1080p, identical, n=50, median 18.704 -> 3.802 ms (-79.7%), p95 20.067 -> 4.563 ms
+RGBA 3840x2160 -> 1080p, identical, n=50, median 18.647 -> 4.006 ms (-78.5%), p95 19.831 -> 4.769 ms
+BGRA 2560x1440 -> 720p, identical, n=50, median 8.256 -> 1.685 ms (-79.6%), p95 8.918 -> 2.108 ms
+RGBA 2560x1440 -> 720p, identical, n=50, median 8.296 -> 1.783 ms (-78.5%), p95 9.020 -> 2.390 ms
+BGRA 3840x2160 -> 1440p, identical, n=50, median 29.457 -> 16.990 ms (-42.3%), p95 30.938 -> 18.130 ms
+RGBA 3840x2160 -> 1440p, identical, n=50, median 29.345 -> 16.751 ms (-42.9%), p95 31.003 -> 17.810 ms
+BGRA 2560x1440 -> 1080p, identical, n=50, median 16.267 -> 9.642 ms (-40.7%), p95 17.751 -> 11.032 ms
+RGBA 2560x1440 -> 1080p, identical, n=50, median 16.223 -> 9.654 ms (-40.5%), p95 17.573 -> 10.456 ms
+BGRA 1920x1080 -> 900p, identical, n=50, median 11.032 -> 10.280 ms (-6.8%), p95 11.822 -> 10.901 ms
+RGBA 1920x1080 -> 900p, identical, n=50, median 10.877 -> 10.142 ms (-6.8%), p95 11.965 -> 10.963 ms
+
+Recheck from the repository benchmark directory
+BGRA 3840x2160 -> 1080p, identical, n=50, median 12.029 -> 2.651 ms (-78.0%), p95 13.251 -> 3.199 ms
+RGBA 3840x2160 -> 1080p, identical, n=50, median 11.822 -> 2.457 ms (-79.2%), p95 12.279 -> 3.462 ms
+BGRA 2560x1440 -> 720p, identical, n=50, median 5.493 -> 1.143 ms (-79.2%), p95 7.105 -> 1.427 ms
+RGBA 2560x1440 -> 720p, identical, n=50, median 5.712 -> 1.155 ms (-79.8%), p95 7.217 -> 1.696 ms
+BGRA 3840x2160 -> 1440p, identical, n=50, median 21.445 -> 12.692 ms (-40.8%), p95 24.914 -> 15.617 ms
+RGBA 3840x2160 -> 1440p, identical, n=50, median 21.303 -> 11.925 ms (-44.0%), p95 26.500 -> 15.398 ms
+BGRA 2560x1440 -> 1080p, identical, n=50, median 11.428 -> 6.846 ms (-40.1%), p95 14.802 -> 8.699 ms
+RGBA 2560x1440 -> 1080p, identical, n=50, median 11.970 -> 7.024 ms (-41.3%), p95 14.932 -> 9.377 ms
+BGRA 1920x1080 -> 900p, identical, n=50, median 7.678 -> 7.712 ms (+0.4%), p95 13.099 -> 12.110 ms
+RGBA 1920x1080 -> 900p, identical, n=50, median 7.493 -> 7.533 ms (+0.5%), p95 9.104 -> 10.236 ms

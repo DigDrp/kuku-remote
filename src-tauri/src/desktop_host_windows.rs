@@ -998,6 +998,41 @@ unsafe fn stream_bgra_to_rgba_row_sse41(src: *const u8, dst: &mut [u8]) {
     }
 }
 
+/// At exactly half size, center-aligned bilinear sampling gives each of the four
+/// input pixels equal weight. Read each pair of rows once, without RGBA scratch rows.
+///
+/// Both source pointers must be 16-byte aligned and readable for 2 * dst.len() bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_half_rgba_row_sse41(top: *const u8, bottom: *const u8, dst: &mut [u8], bgra: bool) {
+    use std::arch::x86_64::{
+        _mm_add_epi16, _mm_maddubs_epi16, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8,
+        _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storel_epi64, _mm_stream_load_si128,
+    };
+    // Put like channels next to each other so maddubs sums horizontal pairs.
+    let pairs = if bgra {
+        _mm_setr_epi8(2, 6, 1, 5, 0, 4, 3, 7, 10, 14, 9, 13, 8, 12, 11, 15)
+    } else {
+        _mm_setr_epi8(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15)
+    };
+    let ones = _mm_set1_epi8(1);
+    let alpha = _mm_set1_epi32(0xff00_0000u32 as i32);
+    debug_assert_eq!(dst.len() % 8, 0);
+    for (i, out) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let a = unsafe { _mm_stream_load_si128(top.add(i * 16).cast()) };
+        let b = unsafe { _mm_stream_load_si128(bottom.add(i * 16).cast()) };
+        let sum = _mm_add_epi16(
+            _mm_maddubs_epi16(_mm_shuffle_epi8(a, pairs), ones),
+            _mm_maddubs_epi16(_mm_shuffle_epi8(b, pairs), ones),
+        );
+        // Round once, just like the general scaler. Two rounded averages can differ by 1.
+        let avg = _mm_srli_epi16::<2>(_mm_add_epi16(sum, _mm_set1_epi16(2)));
+        let pixels = _mm_or_si128(_mm_packus_epi16(avg, avg), alpha);
+        unsafe { _mm_storel_epi64(out.as_mut_ptr().cast(), pixels) };
+    }
+}
+
 unsafe fn read_d3d11_mapped_to_rgba(
     base: *const u8,
     pitch: usize,
@@ -1062,6 +1097,24 @@ unsafe fn read_d3d11_mapped_to_rgba(
             }
             let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
             dst_row.copy_from_slice(src_row);
+        }
+        return Some((dst_w, dst_h, rgba));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if has_sse41
+        && (is_bgra8 || is_rgba8)
+        && src_w == dst_w * 2
+        && src_h == dst_h * 2
+        && (base as usize | pitch) & 15 == 0
+    {
+        // compute_scaled_even_dims guarantees an even output width, so each
+        // 16-byte source load produces two pixels without reading row padding.
+        for (y, dst) in rgba.chunks_exact_mut(dst_row_bytes).enumerate() {
+            unsafe {
+                let top = base.add(2 * y * pitch);
+                stream_half_rgba_row_sse41(top, top.add(pitch), dst, is_bgra8);
+            }
         }
         return Some((dst_w, dst_h, rgba));
     }
@@ -12834,6 +12887,60 @@ mod win_unit_tests {
         let mut lit = black;
         lit[0] = 12;
         assert!(!is_sampled_rgba_all_black(&lit));
+    }
+
+    #[test]
+    fn d3d11_half_scale_matches_bilinear_with_padded_and_unaligned_rows() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        };
+
+        // 162 output pixels exercise the final two-pixel store. A one-pixel
+        // change in either input dimension must still use the general filter.
+        let mut scaler = kuku_remote::h264_vt::RgbaBilinearRowScaler::new();
+        for (w, h, pitch, offset) in [
+            (324, 320, 1312, 0),
+            (324, 320, 1312, 1),
+            (324, 320, 1300, 0),
+            (325, 320, 1312, 0),
+            (324, 319, 1312, 0),
+        ] {
+            let mut storage = vec![0u8; pitch * h + 16];
+            let start = storage.as_ptr().align_offset(16) + offset;
+            let src = &mut storage[start..start + pitch * h];
+            let mut seed = 17u32;
+            for byte in src.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (seed >> 24) as u8;
+            }
+            for (format, bgra) in [
+                (DXGI_FORMAT_B8G8R8A8_UNORM, true),
+                (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, true),
+                (DXGI_FORMAT_R8G8B8A8_UNORM, false),
+                (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false),
+            ] {
+                let dims = (w as u32, h as u32);
+                let (dw, dh, actual) = unsafe {
+                    read_d3d11_mapped_to_rgba(src.as_ptr(), pitch, dims.0, dims.1, format, 160)
+                }
+                .unwrap();
+                assert_eq!((dw, dh), (162, 160));
+                let mut expected = vec![0; actual.len()];
+                scaler.scale_rows_into(dims, (dw, dh), &mut expected, |y, row| {
+                    row.copy_from_slice(&src[y * pitch..y * pitch + w * 4]);
+                    if bgra {
+                        for px in row.as_chunks_mut::<4>().0 {
+                            px.swap(0, 2);
+                        }
+                    }
+                });
+                assert!(
+                    actual == expected,
+                    "mismatch at {w}x{h}, pitch={pitch}, offset={offset}, {format:?}"
+                );
+            }
+        }
     }
 
     #[test]
