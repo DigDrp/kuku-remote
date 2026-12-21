@@ -29,6 +29,21 @@ cargo build -p kuku-remote-app --target aarch64-linux-android --no-default-featu
 The helper `pnpm run tauri:build:private` builds the desktop full flavor. Set
 `KUKU_PRIVATE_FEATURES` only when intentionally building a different role.
 
+### Optional Android Private Host
+
+The app identifier in this branch is `com.digdrp.kukuremote`, intentionally separate from the upstream package. The Android host role is opt-in and is not enabled in normal desktop builds:
+
+```bash
+KUKU_ANDROID_TARGET=aarch64-linux-android \
+KUKU_ANDROID_FLAVOR=flavor-agent \
+KUKU_CUSTOM_MOBILE_APP_ID=com.digdrp.kukuremote \
+pnpm run check:private-android-host
+```
+
+This command performs a Rust compile check for the Android host feature; it does not yet assemble or sign an APK. The feature is Android-only, requires the custom app ID to match `src-tauri/tauri.conf.json`, and rejects official package IDs. It deliberately does **not** enable the upstream unrestricted/no-auth mobile-host mode.
+
+Before hosting is enabled, the private Android agent must have at least one local authentication factor (strong static PIN, dynamic security code, or host TOTP) **and** manual approval enabled. A configured Relay alone cannot satisfy this check. The existing mobile anti-fraud challenge remains active. iOS never receives this host unlock and remains controller / screen-sharing only.
+
 ## Network policy acceptance criteria
 
 The private client must use LAN discovery/direct connections first, then direct P2P,
