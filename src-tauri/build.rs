@@ -39,6 +39,11 @@ const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com
 </assembly>"#;
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_PRIVATE_EDITION").is_some()
+        && env::var_os("CARGO_FEATURE_CLOUD").is_some()
+    {
+        panic!("SECURITY ERROR: private-edition cannot be built with the cloud feature; use --no-default-features and select an app flavor explicitly");
+    }
     emit_native_build_version();
     let unlocked = emit_mobile_host_policy_flags();
     emit_community_build_flag(unlocked);
