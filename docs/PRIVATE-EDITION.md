@@ -70,3 +70,7 @@ Before calling a release private, also audit frontend endpoints, hard-coded host
 DNS/SNI targets, telemetry, updater and download mirrors, OAuth/browser handoffs, WebView
 requests, native plugins, Android manifests, iOS entitlements, and CI release workflows.
 Run network-capture tests with official domains blocked and verify no official traffic occurs.
+
+## CI validation
+
+Pushes to the `private-edition` branch run the repository CI workflow. For a focused Linux validation, use a commit subject containing `[only:linux]`; this keeps the first validation pass narrower than the full platform matrix. A green CI run is required before merging this branch.
