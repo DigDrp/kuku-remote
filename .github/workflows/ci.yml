@@ -2,7 +2,7 @@ name: CI (Zero-Warning Gate)
 
 on:
   push:
-    branches: [main]
+    branches: [main, private-edition]
   pull_request:
 
 permissions:
@@ -91,6 +91,7 @@ jobs:
           pnpm run i18n:check
           pnpm run build
           pnpm run build:web
+          pnpm run build:private-ui
 
   linux-and-android:
     name: Linux & Android 3-Flavor Clippy (-D warnings)
@@ -156,6 +157,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
+          cargo check -p kuku-remote-app --no-default-features --features flavor-full,private-edition --locked
 
       - name: Android 3-Flavor zero-warning Clippy gate
         run: |
