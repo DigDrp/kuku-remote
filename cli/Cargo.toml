@@ -11,7 +11,8 @@ name = "kuku"
 path = "src/main.rs"
 
 [features]
-default = ["cloud"]
+default = ["private-edition"]
+private-edition = ["kuku-remote/private-edition"]
 cloud = ["kuku-remote/cloud"]
 
 [dependencies]
