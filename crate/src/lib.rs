@@ -5,8 +5,8 @@
 //! Strictly decoupled from `kuku-qemu`, `kuku-image`, and `kuku-graphics` so it compiles cleanly
 //! on Windows, Linux, macOS, iOS, and Android.
 
-#[cfg(all(feature = "private-edition", feature = "cloud"))]
-compile_error!("Private Edition cannot be compiled with the cloud feature.");
+#[cfg(feature = "cloud")]
+compile_error!("KuKu Remote Private Edition does not include Cloud support.");
 
 pub mod bridge;
 pub mod client;
