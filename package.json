@@ -10,6 +10,8 @@
     "dev:web": "vite --config vite.web.config.ts",
     "build": "tsc && vite build",
     "build:no-cloud": "tsc && KUKU_ENABLE_CLOUD=0 vite build",
+    "build:private-ui": "tsc && node scripts/build-private-ui.mjs",
+    "tauri:build:private": "node scripts/build-private.mjs",
     "build:web": "tsc && vite build --config vite.web.config.ts",
     "build:web:no-cloud": "tsc && KUKU_ENABLE_CLOUD=0 vite build --config vite.web.config.ts",
     "preview": "vite preview",
