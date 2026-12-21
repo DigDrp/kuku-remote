@@ -4395,6 +4395,16 @@ pub fn resume_agent_hosting_inner(
             crate::agent_host::validate_host_permissions(os_lbl, screen_ok, input_ok)?;
         }
 
+        #[cfg(feature = "private-mobile-host")]
+        if os_lbl == "android"
+            && !state.agent_backend.has_private_mobile_host_authorization()
+        {
+            return Err(
+                "PRIVATE_MOBILE_HOST_AUTH_REQUIRED: Android Private Host requires a local PIN, dynamic security code or host TOTP, with manual approval enabled"
+                    .into(),
+            );
+        }
+
         let official_uid = signed_in_official_account_uid(state);
         if mobile_self_only {
             let Some(uid) = official_uid else {
