@@ -2793,6 +2793,15 @@ impl LocalAgentHostBackend {
             || !self.is_shield_paused()
     }
 
+    /// Private Android hosting must retain an explicit credential and host-side approval.
+    /// A relay endpoint alone is never sufficient authorization.
+    pub fn has_private_mobile_host_authorization(&self) -> bool {
+        let credential_configured = self.has_static_pin()
+            || self.effective_dynamic_token_enabled()
+            || self.host_totp_vault.is_enabled();
+        credential_configured && self.manual_approval_enabled.load(Ordering::SeqCst)
+    }
+
     pub fn has_pending_approval(&self) -> bool {
         self.current_pending_approval_view().is_some()
     }
