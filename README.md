@@ -83,7 +83,7 @@ Private Edition packages must be built from this `private-edition` branch. Until
 
 - **Six top-level views**: Home · Devices · Remote Connect · File Transfer · Screen Wall · Toolbox.
 - **Bento Workbench** (or **Classic Compact**) home: device card with OS, resolution, refresh rate and route; live **display snapshots**; a 2×4 **Quick Tools** grid (Reboot, Shut Down, Lock Screen, Terminal, Record, Screenshot, Send / Receive File); live **CPU / RAM / disk / network** telemetry; and your **favorite devices**.
-- **Device manager**: search by name, remark or IP; **remarks**, **favorites ★**, **custom groups** and online/offline timestamps for supported local and explicitly paired devices. Device notes and preferences are stored locally; no account-based cloud sync is used.
+- **Device manager**: search by name, remark or IP; use local remarks, favorites and custom groups with online/offline timestamps. Device notes and preferences stay local; no account-based cloud sync is used.
 - **Not included**: upstream managed KuKuVM virtual-device orchestration and cloud-based device sync are excluded from this Private Edition.
 
 ### Connect anywhere
@@ -239,35 +239,11 @@ There is no official-cloud tier or official-relay fallback in this branch. When 
 
 ## Download & verify
 
-Private Edition release packages must be built from this branch. Until a verified release is published here, use the source-build instructions in [Private Edition documentation](./docs/PRIVATE-EDITION.md). Do not download or install the upstream official packages.
-
-| Platform | Asset | Notes |
-|---|---|---|
-| Windows 10/11 x64 | `KuKu-Remote-windows-x64-setup.exe` / `KuKu-Remote-windows-x64.msi` | Full client, pre-login service and UAC secure-desktop support |
-| macOS 12.3+ (Apple Silicon / Intel) | `KuKu-Remote-<ver>-arm64.dmg` / `KuKu-Remote-<ver>-x64.dmg` | Drag-to-Applications installer; pinned signature keeps Screen Recording & Accessibility grants |
-| Linux x64 | `KuKu-Remote-linux-x86_64.AppImage` / `KuKu-Remote-linux-amd64.deb` | Controller and host (X11 / Wayland) |
-| Linux ARM64 | `KuKu-Remote-linux-aarch64.AppImage` / `KuKu-Remote-linux-arm64.deb` | Controller and host |
-| **Lite** — Windows 7 SP1+ x64 | `KuKu-Remote-Lite-windows-x64.exe` | Single executable, no WebView2 |
-| **Lite** — macOS 11+ | `KuKu-Remote-Lite-<ver>-arm64.dmg` / `KuKu-Remote-Lite-<ver>-x64.dmg` (+ `.tar.gz`) | Apple Silicon / Intel |
-| **Lite** — Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb` (+ `.tar.gz`) | glibc ≥ 2.28, UOS 20 / Kylin V10 SP1 |
-| Headless agent | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | Static daemon for terminal, files and MCP |
-| CLI | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` and `kuku mcp stdio` |
-| Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | Signing fingerprint in [`SECURITY.md`](./SECURITY.md) |
-| iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | Unsigned, for sideloading tools |
-
-Verify that a file was built from this repository:
-
-```bash
-gh attestation verify <downloaded-file> --repo DigDrp/kuku-remote
-```
-
----
+Private Edition does not use upstream installers or releases. Build packages from this branch using [Private Edition documentation](./docs/PRIVATE-EDITION.md). Multi-platform compile checks are configured in GitHub Actions; signed installers and APK/IPA assembly still require release validation.
 
 ## Updates
 
-Private Edition has no background OTA checks, official updater, or cloud-delivered UI/core patches. Upgrades are initiated by the administrator using a package built and verified from this fork.
-
----
+Private Edition has no background OTA checks, official updater or cloud-delivered UI/core patches. Administrators upgrade manually using a package built and verified from this fork.
 
 ## Repository layout
 
