@@ -19,8 +19,8 @@ portable-default = []
 readme-demo = []
 
 [dependencies]
-kuku-remote-backend = { path = "../backend", default-features = false, features = ["role-controller", "role-agent"] }
-kuku-remote = { path = "../crate", default-features = false, features = ["piv"] }
+kuku-remote-backend = { path = "../backend", default-features = false, features = ["role-controller", "role-agent", "private-edition"] }
+kuku-remote = { path = "../crate", default-features = false, features = ["piv", "private-edition"] }
 kuku-proto.workspace = true
 kuku-gfx = { workspace = true, features = ["std", "simd"] }
 tokio.workspace = true
