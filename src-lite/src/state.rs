@@ -1343,12 +1343,10 @@ impl LiteAppState {
         });
     }
 
-    #[cfg(feature = "cloud")]
     pub fn connect_mesh_node(&mut self, node: MeshNodeSummary) {
         self.connect_mesh_node_with_options(node, None, None);
     }
 
-    #[cfg(feature = "cloud")]
     pub fn connect_mesh_node_with_options(
         &mut self,
         node: MeshNodeSummary,
