@@ -5,7 +5,8 @@ import react from "@vitejs/plugin-react";
 import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 
 const host = process.env.TAURI_DEV_HOST;
-const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
+const privateEdition = process.env.KUKU_PRIVATE_EDITION === "1";
+const rawCloudFlag = privateEdition ? "0" : (process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1");
 const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
 
 function kukuUiEntryManifestPlugin(): Plugin {
@@ -58,6 +59,7 @@ export default defineConfig(async () => ({
   base: "./",
   define: {
     __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
+    __KUKU_PRIVATE_EDITION__: JSON.stringify(privateEdition),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuUiEntryManifestPlugin()],
