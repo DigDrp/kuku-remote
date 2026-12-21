@@ -1,4 +1,4 @@
-# KuKu 远程 (`kuku-remote`) — 开源端到端加密的全平台低延迟远控
+# KuKu 远程 Private Edition (`kuku-remote`) — 私有化端到端加密远控
 
 [![Private Edition CI](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml/badge.svg?branch=private-edition)](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml?query=branch%3Aprivate-edition)
 [![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases)
@@ -9,9 +9,9 @@
 
 [English](./README.md) | **简体中文** | [私有自建中继](https://github.com/DigDrp/kuku-relay/tree/private-edition) | [Private Edition 构建说明](./docs/PRIVATE-EDITION.zh-CN.md) | [安全架构](./SECURITY.md)
 
-**KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
+**KuKu 远程 Private Edition** 基于 **Rust**，面向 **Windows、macOS、Linux 与 Android** 私有部署：桌面画面最高 **144 Hz**，保留远程桌面、文件传输、终端、剪贴板和面向 AI Agent 的 **MCP 网关**。iOS / iPadOS 仅作为控制端与屏幕共享端，不作为完整被控端。另有纯 CPU 渲染的 **Lite** 桌面版本。
 
-> **为什么开源客户端？** 远控软件需要录屏、无障碍触控、系统服务与终端等最高级别权限，“敢不敢装”取决于透明度。我们将**全平台客户端**、底层协议库与 **[`kuku-relay` 中继服务端](https://github.com/DigDrp/kuku-relay)** 完整开源，私有版必须从当前分支构建；在本 Fork 发布经过验证的安装包前，请按私有版构建说明从源码编译。
+> **私有版边界：** 仅使用本地设备、LAN/P2P 与管理员配置的自建 Relay；不包含官方账号、OAuth、云端设备管理、官方中继、托管网页主控或云端自动更新。私有版必须从当前分支构建；请按私有版构建说明从源码编译。
 
 <p align="center">
   <img src="./assets/readme/zh/home.png" alt="KuKu 远程桌面端首页（全景工作台）" width="900" />
@@ -84,15 +84,15 @@
 
 - **六大一级视图**：首页 · 设备管理 · 远程连接 · 文件传输 · 屏幕墙 · 工具箱。
 - **全景工作台**（也可切回**经典精简**）：设备主卡展示系统、分辨率、刷新率与当前链路；实时**显示屏快照**；2×4 **快捷工具**（远程重启、关机、锁屏、终端、录屏、截屏、发送 / 接收文件）；实时 **CPU / 内存 / 磁盘 / 网速**；以及**常用设备**。
-- **设备管理**：按名称、备注或 IP 搜索；支持**备注**、**星标常用**、**自定义分组**、“离线 · 3 小时前”时间提示，并区分 Windows、macOS、Linux、Android、iOS / iPadOS、鸿蒙、KuKuVM 与浏览器（Chrome / Safari / Firefox / Edge）设备图标。备注、常用与偏好在你的设备之间实时同步。
-- **虚拟设备（KuKuVM）**：[KuKuVM](https://kukuvm.com) 安卓虚拟机与实体设备并列显示，可远程开机，APK 静默安装。
+- **设备管理**：按名称、备注或 IP 搜索；支持**备注**、**星标常用**、**自定义分组**和在线/离线状态。设备备注与偏好保存在本地，不依赖账号云同步。
+- **不包含的上游托管功能**：KuKuVM 云端虚拟设备编排和基于账号的设备云同步不属于 Private Edition。
 
 ### 随时随地连接
 
 <p align="center"><img src="./assets/readme/zh/remote-connect.png" alt="远程连接" width="900" /></p>
 
-- 输入 **9 位设备码**、局域网 IP 或主机名，配合 **5 分钟动态安全码**或**自定义连接密码**即可连接；登录同一账号的设备之间免确认直连。
-- 支持**局域网自动发现**、**常用设备**、**扫码登录**（信任设备 / 临时设备，闲置自动退出）、第三方 OAuth 登录，以及配合自建中继的**私有云（免登录）**模式。
+- 使用设备定位信息（ID、局域网 IP 或主机名）发起连接，必须通过被控端动态安全码/强凭据及主机审批或可信控制端策略；设备 ID 仅用于定位，不代表授权。
+- 支持**局域网发现**、本地保存设备、明确的控制端配对/信任、主机审批，以及管理员手动配置的自建 Relay。私有路径失败时直接报错，不回退官方中继。
 - 自动并发竞速选路：**局域网直连 → 公网 P2P（KRP-UDP）→ 自建中继 → 官方多通道中继**，并以彩色标签显示当前链路。NAT 类型识别、端口步长预测与生日悖论打洞，让 P2P 在大多数路由器、Clash / TUN Fake-IP、Tailscale、EasyTier 环境下依然可用。
 - 支持全局或单设备**强制中继**、UDP 被限速网络的纯 TCP / WSS 模式、**固定 P2P 监听端口**（可选 UPnP / NAT-PMP / PCP 自动映射与 DDNS），以及可配置的**网络代理**。
 
@@ -208,10 +208,10 @@
   </tr>
 </table>
 
-- **远控**：账号设备按**在线 / 离线**分组，一键**连接**；同时支持局域网、私有云与直接地址连接。
+- **远控**：本地保存和明确配对的设备按**在线 / 离线**分组，一键**连接**；支持局域网、P2P、自建 Relay 与直接地址连接。
 - **远控画面**：自适应 / 1:1、多显示器切换、30 / 60 fps，画质按链路自动选择（局域网原画、P2P 超清、中继均衡）并可在顶栏随时切换，剪贴板同步、Ctrl+Alt+Del，以及**无边框全屏**：鼠标贴近屏幕顶部时呼出顶栏，移开自动收起（也可固定顶栏）。
 - **被控**：开启 / 暂停被控、设备码与动态安全码、连接确认、信任主控与 MCP 开关；作为被控端时依然可为完整版提供终端、文件与 MCP 服务。
-- **账号 / 中继 / 服务**：密码或扫码登录、自建中继与加密分享码、私有云、网络代理、仅局域网 / 仅中继模式、后台服务、开机自启、智能更新与诊断日志。关闭窗口即干净退出，托盘驻留为可选项。
+- **私有网络 / 服务**：自建中继与加密分享码、网络代理、仅局域网 / 仅中继模式、后台服务、开机自启、本地诊断和管理员手动升级。不包含账号登录、OAuth 或云同步。
 - **Lite 刻意不包含**：全景工作台、屏幕墙、图形化文件传输与终端工作台、界面热更新与移动端 —— 这些请使用完整版。
 
 ---
@@ -233,7 +233,7 @@
 ## 安全模型
 
 - **全链路强制端到端加密**：`X25519` 密钥交换 + `HKDF-SHA256` + `ChaCha20-Poly1305`，并以 `Ed25519` 钉扎被控端身份；中继只能看到密文，被控端身份变更必须显式重新信任。
-- **默认拒绝**：未绑定账号且未设置强凭据时被控端拒绝监听；未加密会话一律拒绝输入、文件、剪贴板与终端指令。
+- **默认拒绝**：被控端必须配置强凭据并执行授权策略；未加密会话一律拒绝输入、文件、剪贴板与终端指令。设备 ID 不是授权凭据。
 - **透明构建**：安装包由本仓库编译并附带签名溯源，固定签名身份保证升级后系统权限不丢失。详细说明与签名指纹见 [`SECURITY.md`](./SECURITY.md)。
 
 ---
@@ -266,7 +266,7 @@ gh attestation verify <下载的安装包路径> --repo DigDrp/kuku-remote
 
 ## 版本更新
 
-官方桌面版采用三轨更新：秒级 **界面热更新**（带启动防变砖看门狗）、静默 **核心补丁** 与完整安装包，全部使用 Ed25519 签名并通过 IPC ABI 兼容校验。从源码自行编译时会自动设置 `KUKU_IS_COMMUNITY_BUILD=1` 关闭分轨热更新，官方更新不会覆盖你的修改；移动端自编译包会自动追加 `.oss` 包名后缀，可与官方版共存。
+Private Edition 不执行后台 OTA 检查，不使用官方更新服务，也不拉取云端界面/核心补丁。升级由管理员从本 Fork 构建并验证安装包后手动执行。
 
 ---
 
@@ -300,7 +300,7 @@ gh attestation verify <下载的安装包路径> --repo DigDrp/kuku-remote
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | 多点触控、键位映射、宏与输入领域模型库 |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | 纯 Rust APK / APKS / AXML / ARSC 解析库 |
 
-> **开源边界**：KuKu 远程全部客户端（完整版、Lite、网页版、移动端）、`kuku-remote-agent`、命令行、协议 / APK 底层库与 `kuku-relay` 均已开源；官方托管的 KuKu Cloud 控制面与 macOS [KuKuVM](https://kukuvm.com) 虚拟化引擎为闭源。
+> **Private Edition 范围**：桌面客户端、受支持的 Android 角色、iOS 控制端/屏幕共享、无桌面守护端、命令行、协议/APK 底层库与自建 Relay 从源码构建。托管网页版、KuKu Cloud、OAuth 与 KuKuVM 云端编排不属于私有部署。
 
 ---
 
@@ -311,7 +311,8 @@ gh attestation verify <下载的安装包路径> --repo DigDrp/kuku-remote
 ```bash
 pnpm install --frozen-lockfile
 pnpm run i18n:check
-pnpm tauri dev                          # 完整版
+pnpm run build:private-ui             # 私有前端包
+pnpm run tauri:build:private            # 私有桌面客户端
 cargo run -p kuku-remote-lite           # KuKu 远程 Lite
 cargo build --release -p kuku-remote-agent
 ```
