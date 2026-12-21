@@ -17323,6 +17323,49 @@ mod tests {
         assert_eq!(current_pinned_direct_addr(), None);
     }
 
+    #[cfg(feature = "private-edition")]
+    #[tokio::test]
+    async fn private_edition_self_hosted_relay_failure_never_falls_back_to_official_relay() {
+        let relay = SelfHostedRelayNode {
+            id: "private-relay".into(),
+            name: "Private Relay".into(),
+            ws_url: "ws://127.0.0.1:9".into(),
+            access_token: Some("local_access_key_123".into()),
+            server_pubkey_hex: None,
+            connection_mode: Some("relay_only".into()),
+            link_mode: None,
+            updated_at_ms: now_epoch_ms(),
+        };
+
+        // Even a stale official-relay preference and a caller-provided consent flag
+        // cannot activate official fallback in a Private Edition build.
+        let result = connect_via_relay_paths_probe(
+            None,
+            Some("stale-cloud-token"),
+            Some("stale-user-id"),
+            "private-controller",
+            "Private Controller",
+            "linux",
+            "private-host",
+            None,
+            Some(&relay),
+            Some(OFFICIAL_RELAY_OVERRIDE_ID),
+            true,
+        )
+        .await;
+
+        assert!(result.is_err(), "an unavailable private relay must fail closed");
+        let error = result.err().unwrap_or_default();
+        assert!(
+            !error.starts_with(SELF_HOSTED_FALLBACK_CONSENT_PREFIX),
+            "private mode must not offer official-relay fallback: {error}"
+        );
+        assert!(
+            !error.contains("Official Relay"),
+            "private mode must not route or retry via an official relay: {error}"
+        );
+    }
+
     #[tokio::test]
     async fn probe_direct_endpoints_measures_live_listener_and_invalid_addr() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
