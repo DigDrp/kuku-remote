@@ -5,6 +5,8 @@
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
+> **Private Edition 分支说明：** 当前 `private-edition` 分支的 Rust 构建不启用 `cloud` Feature，前端也关闭云功能开关。因此官方账号登录、OAuth、云端设备网格、官方中继选择和云端更新路径均不属于该构建。请按[私有版构建说明](./docs/PRIVATE-EDITION.md)编译，不要安装上游 `kukuvm/kuku-remote` 的官方安装包。iOS 仍是控制端/屏幕共享能力，不作为完整被控端。
+
 [English](./README.md) | **简体中文** | [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
@@ -220,11 +222,11 @@
   <img src="./assets/krp-architecture.svg" alt="KuKu 远程三级智能传输与端到端加密架构图" width="880" />
 </p>
 
-1. **Tier 0 局域网 / 公网 P2P（`KRP-UDP`，永久免费不限速）**：并发竞速、UPnP / PCP / NAT-PMP、XOR 前向纠错与 NACK / TLP 尾包重传，局域网延迟通常 3–15 ms。
-2. **Tier 1 私有自建中继（永久免费不限速）**：一行命令在 VPS、软路由或 NAS 部署 [`kuku-relay`](https://github.com/kukuvm/kuku-relay)（systemd / Docker / compose，客户端内置部署向导自动生成命令），最多 16 条并行条带通道 + KRP-UDP 转发，内置 STUN 支持免登录 P2P 打洞。
-3. **Tier 2 官方设备网格**：登录账号即可跨网自动穿透，并由多通道中继兜底（闲置 VPS 也可接入控制中心成为社区贡献节点）。
+1. **Tier 0：局域网直连**：发现本地可信设备并尝试直连。
+2. **Tier 1：公网 P2P（`KRP-UDP`）**：通过 NAT 穿透建立直连，并继续使用原有端到端加密握手。
+3. **Tier 2：明确配置的自建中继**：只连接管理员配置的私有 Relay 节点。
 
-自建中继可通过**加密分享码**（`kuku-relay://enc1/…`）一键导入，并可选在你的设备间同步（端到端加密或仅元数据）。当自建中继不可达时，客户端会**先征得你的同意**再回落到官方中继。
+本分支没有官方云端层级，也不存在官方中继回退。所有私有链路不可达时，客户端会报告连接失败，不会静默离开私有网络。
 
 ---
 
@@ -238,7 +240,7 @@
 
 ## 下载与验真
 
-前往 **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** 下载（国内推荐高速镜像 **[yc.kukuvm.com](https://yc.kukuvm.com)**）：
+Private Edition 安装包必须从本分支构建。在本 Fork 发布经过验证的安装包之前，请使用[私有版构建说明](./docs/PRIVATE-EDITION.md)从源码编译。不要下载或安装上游官方安装包。
 
 | 平台 | 安装包 | 说明 |
 |---|---|---|
