@@ -12,6 +12,7 @@ import type { BuildFlavorInfo } from "../types/remote.ts";
 import {
   CLOUD_COMPILED_IN,
   CLOUD_DISABLED_ERROR,
+  PRIVATE_EDITION_BUILD,
   isCloudEnabled,
   resolveCloudCompiledIn,
 } from "./cloudFeature.ts";
@@ -42,17 +43,18 @@ function makeFlavor(overrides: Partial<BuildFlavorInfo> = {}): BuildFlavorInfo {
   };
 }
 
-test("CLOUD_COMPILED_IN defaults to true in raw Node test environment", () => {
-  assert.equal(CLOUD_COMPILED_IN, true);
+test("Private Edition defaults Cloud off and refuses runtime re-enablement", () => {
+  assert.equal(PRIVATE_EDITION_BUILD, true);
+  assert.equal(CLOUD_COMPILED_IN, false);
   assert.equal(resolveCloudCompiledIn(false), false);
-  assert.equal(resolveCloudCompiledIn(true), true);
+  assert.equal(resolveCloudCompiledIn(true), false);
   assert.match(CLOUD_DISABLED_ERROR, /^CLOUD_DISABLED:/);
 });
 
-test("isCloudEnabled honors backend BuildFlavorInfo.supports_cloud", () => {
-  assert.equal(isCloudEnabled(null), true);
-  assert.equal(isCloudEnabled(undefined), true);
-  assert.equal(isCloudEnabled(makeFlavor({ supports_cloud: true })), true);
-  assert.equal(isCloudEnabled(makeFlavor({ supports_cloud: undefined })), true);
+test("isCloudEnabled remains false regardless of backend flavor metadata", () => {
+  assert.equal(isCloudEnabled(null), false);
+  assert.equal(isCloudEnabled(undefined), false);
+  assert.equal(isCloudEnabled(makeFlavor({ supports_cloud: true })), false);
+  assert.equal(isCloudEnabled(makeFlavor({ supports_cloud: undefined })), false);
   assert.equal(isCloudEnabled(makeFlavor({ supports_cloud: false })), false);
 });
