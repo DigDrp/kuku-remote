@@ -4,7 +4,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-> **Private Edition branch:** This `private-edition` branch is built without the Rust `cloud` feature and with the frontend cloud flag disabled. Official account sign-in, OAuth, cloud device mesh, official relay selection and cloud update paths are not available in this build. Use the private build command in [Private Edition documentation](./docs/PRIVATE-EDITION.md); do not install binaries from upstream `DigDrp/kuku-remote`. iOS remains a controller/screen-sharing platform as in upstream; it is not a full host.
+> **Private Edition branch:** This `private-edition` branch is built without the Rust `cloud` feature and with the frontend cloud flag disabled. Official account sign-in, OAuth, cloud device mesh, official relay selection and cloud update paths are not available in this build. Use the private build command in [Private Edition documentation](./docs/PRIVATE-EDITION.md); do not install binaries from upstream `kukuvm/kuku-remote`. iOS remains a controller/screen-sharing platform as in upstream; it is not a full host.
 
 **English** | [简体中文](./README.zh-CN.md) | [Private Relay (`kuku-relay`)](https://github.com/DigDrp/kuku-relay/tree/private-edition) | [Private Edition Guide](./docs/PRIVATE-EDITION.md) | [Security](./SECURITY.md)
 
@@ -125,13 +125,13 @@ Watch many machines at once in Auto / 2×2 / 3×3 / 4×4 grids with Fit or Fill,
 
 <p align="center"><img src="./assets/readme/en/files.png" alt="Dual-pane file transfer" width="900" /></p>
 
-Dual-pane, end-to-end encrypted file manager with chunked transfers and drag-and-drop between panes. `.apk` and split `.apks` bundles are inspected offline and pushed to Android phones or KuKuVM (silent install on KuKuVM).
+Dual-pane, end-to-end encrypted file manager with chunked transfers and drag-and-drop between panes. `.apk` and split `.apks` bundles are inspected offline and can be transferred to supported Android hosts; upstream KuKuVM orchestration is excluded.
 
 ### Toolbox & port mapping
 
 <p align="center"><img src="./assets/readme/en/toolbox.png" alt="Toolbox" width="900" /></p>
 
-Terminal, Wireless Second Display, file transfer, screen wall, APK installer and the **AI MCP Gateway & Security Center** in one place. **Port Mapping** forwards TCP ports (`-L`) or a SOCKS5 proxy (`-D`) through the encrypted session, with cloud sync, JSON import/export and host-side policy.
+Terminal, Wireless Second Display, file transfer, screen wall, APK installer and the **AI MCP Gateway & Security Center** in one place. **Port Mapping** forwards TCP ports (`-L`) or a SOCKS5 proxy (`-D`) through the encrypted session, with local JSON import/export and host-side policy.
 
 ### Security & privacy
 
@@ -163,7 +163,7 @@ Light / Dark / System appearance, accent palettes with a custom color picker, fi
 </table>
 
 - **Screen Touch** or **Mouse Pointer** modes, a 3-state **virtual mouse** with scroll joystick, one-finger panning when zoomed, a full **PC keyboard** and a Termux-style two-row shortcut bar.
-- Auto / landscape / portrait orientation, **Picture-in-Picture** when you switch apps, and an **Apps** tab that launches Android / KuKuVM apps remotely and pins them as home-screen shortcuts (desktop `.lnk` / `.app` / `.desktop`, Android shortcuts, iOS widgets).
+- Auto / landscape / portrait orientation, **Picture-in-Picture** when you switch apps, and an **Apps** tab for supported local Android app shortcuts (desktop `.lnk` / `.app` / `.desktop`, Android shortcuts, iOS widgets).
 - **Android flavors**: `controller` (zero sensitive permissions, verified with `aapt2` in CI), `agent` (rootless hosting with a 10-finger accessibility gesture synthesizer, internal audio, APK installer, AMOLED black-overlay keep-awake) and `full` (both).
 
 ---
