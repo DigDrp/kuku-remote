@@ -11,7 +11,8 @@ name = "kuku_remote_ohos"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["cloud"]
+default = ["private-edition"]
+private-edition = ["kuku-remote/private-edition"]
 cloud = ["kuku-remote/cloud"]
 
 [dependencies]
