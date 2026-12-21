@@ -46,11 +46,8 @@ fn main() {
         panic!("SECURITY ERROR: Private Edition cannot be built with the cloud feature");
     }
     emit_native_build_version();
-    let unlocked = emit_mobile_host_policy_flags();
-    if unlocked {
-        panic!("SECURITY ERROR: unrestricted community mobile hosting is disabled in Private Edition; configure a strong host credential and explicit authorization instead");
-    }
-    emit_community_build_flag(false);
+    let private_mobile_host = emit_mobile_host_policy_flags();
+    emit_community_build_flag(private_mobile_host);
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit"),
         Ok("ios") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit"),
@@ -67,14 +64,23 @@ fn emit_mobile_host_policy_flags() -> bool {
     println!("cargo:rerun-if-env-changed=KUKU_CUSTOM_MOBILE_APP_ID");
     println!("cargo:rerun-if-env-changed=KUKU_OFFICIAL_RELEASE");
     println!("cargo:rerun-if-env-changed=KUKU_RELEASE_TAG_SEED");
-    let feature_unlocked = env::var("CARGO_FEATURE_COMMUNITY_UNRESTRICTED_MOBILE_HOST").is_ok();
-    let env_unlocked = matches!(
+
+    let legacy_env_unlock = matches!(
         env::var("KUKU_UNLOCK_COMMUNITY_MOBILE_HOST").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes" | "YES")
     );
-    let unlocked = feature_unlocked || env_unlocked;
-    if !unlocked {
+    if legacy_env_unlock {
+        panic!("SECURITY ERROR: the legacy unrestricted mobile-host environment switch is disabled; use the guarded private-mobile-host Cargo feature");
+    }
+
+    let enabled = env::var_os("CARGO_FEATURE_PRIVATE_MOBILE_HOST").is_some();
+    if !enabled {
+        println!("cargo:rustc-env=KUKU_PRIVATE_MOBILE_HOST_UNLOCKED=0");
+        println!("cargo:rustc-env=KUKU_EXPECTED_CUSTOM_MOBILE_APP_ID=");
         return false;
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        panic!("SECURITY ERROR: private-mobile-host is Android-only");
     }
 
     let official_flag = matches!(
@@ -85,20 +91,31 @@ fn emit_mobile_host_policy_flags() -> bool {
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
     if official_flag || has_release_seed {
-        panic!(
-            "SECURITY ERROR: KUKU_UNLOCK_COMMUNITY_MOBILE_HOST / community-unrestricted-mobile-host cannot be enabled in an official release build"
-        );
+        panic!("SECURITY ERROR: private-mobile-host cannot be enabled in an official release build");
     }
 
     let custom_id = env::var("KUKU_CUSTOM_MOBILE_APP_ID")
         .ok()
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
-    if custom_id.is_empty() || !is_valid_custom_reverse_dns_app_id(&custom_id) {
+    if !is_valid_custom_reverse_dns_app_id(&custom_id) {
+        panic!("SECURITY ERROR: private-mobile-host requires a valid non-official KUKU_CUSTOM_MOBILE_APP_ID");
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
+    let config_path = manifest_dir.join("tauri.conf.json");
+    println!("cargo:rerun-if-changed={}", config_path.display());
+    let config_text = std::fs::read_to_string(&config_path).expect("could not read tauri.conf.json");
+    let config: serde_json::Value = serde_json::from_str(&config_text).expect("invalid tauri.conf.json");
+    let configured_id = config.get("identifier").and_then(serde_json::Value::as_str).unwrap_or("");
+    if configured_id != custom_id {
         panic!(
-            "KUKU_UNLOCK_COMMUNITY_MOBILE_HOST=1 requires KUKU_CUSTOM_MOBILE_APP_ID=<reverse.dns.id> (e.g. org.example.myremote) and must NOT use the official com.kukuvm prefix (got '{custom_id}')"
+            "SECURITY ERROR: KUKU_CUSTOM_MOBILE_APP_ID ('{custom_id}') must exactly match tauri.conf.json identifier ('{configured_id}')"
         );
     }
+
+    println!("cargo:rustc-env=KUKU_PRIVATE_MOBILE_HOST_UNLOCKED=1");
+    println!("cargo:rustc-env=KUKU_EXPECTED_CUSTOM_MOBILE_APP_ID={custom_id}");
     true
 }
 
