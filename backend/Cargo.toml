@@ -14,7 +14,7 @@ role-controller = []
 role-agent = []
 ssh-fallback = ["kuku-remote/ssh-fallback"]
 community-build = []
-community-unrestricted-mobile-host = ["community-build"]
+private-mobile-host = ["community-build"]
 
 [dependencies]
 kuku-core.workspace = true
