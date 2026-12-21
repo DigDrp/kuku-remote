@@ -24,6 +24,9 @@ flavor-full = ["role-controller", "role-agent"]
 # 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
 #    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
 community-build = ["kuku-remote-backend/community-build"]
+# Private Edition: cloud code must be excluded at compile time.
+# Build with --no-default-features and explicitly select a flavor.
+private-edition = ["community-build"]
 # 5. Open-source self-compiled mobile build with custom non-com.kukuvm application ID allowing
 #    unauthenticated LAN / self-hosted mobile hosting (forbidden on official builds/bundle IDs).
 community-unrestricted-mobile-host = [
