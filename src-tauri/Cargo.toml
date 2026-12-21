@@ -27,17 +27,15 @@ community-build = ["kuku-remote-backend/community-build"]
 # Private Edition: cloud code must be excluded at compile time.
 # Build with --no-default-features and explicitly select a flavor.
 private-edition = ["community-build", "kuku-remote-backend/private-edition", "kuku-remote/private-edition"]
-# 5. Open-source self-compiled mobile build with custom non-com.kukuvm application ID allowing
-#    unauthenticated LAN / self-hosted mobile hosting (forbidden on official builds/bundle IDs).
-community-unrestricted-mobile-host = [
-  "community-build",
-  "kuku-remote-backend/community-unrestricted-mobile-host",
-]
+# Optional Android private-host role. Unlike the upstream unrestricted mode, the private
+# host path still requires a local credential and manual approval.
+private-mobile-host = ["community-build", "kuku-remote-backend/private-mobile-host"]
 # Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build.workspace = true
+serde_json.workspace = true
 
 [dependencies]
 kuku-remote-backend = { path = "../backend", default-features = false }
