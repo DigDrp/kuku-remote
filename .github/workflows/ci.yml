@@ -166,6 +166,8 @@ jobs:
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-controller,private-edition -- -D warnings
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,private-edition -- -D warnings
           cargo check -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-full,private-edition --locked
+          KUKU_CUSTOM_MOBILE_APP_ID=com.digdrp.kukuremote cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,private-edition,private-mobile-host -- -D warnings
+          KUKU_CUSTOM_MOBILE_APP_ID=com.digdrp.kukuremote cargo check -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,private-edition,private-mobile-host --locked
 
   macos-check:
     name: macOS Apple Silicon & Intel x64 Clippy (-D warnings)
