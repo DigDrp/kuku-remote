@@ -39,14 +39,18 @@ const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com
 </assembly>"#;
 
 fn main() {
-    if env::var_os("CARGO_FEATURE_PRIVATE_EDITION").is_some()
-        && env::var_os("CARGO_FEATURE_CLOUD").is_some()
-    {
-        panic!("SECURITY ERROR: private-edition cannot be built with the cloud feature; use --no-default-features and select an app flavor explicitly");
+    if env::var_os("CARGO_FEATURE_PRIVATE_EDITION").is_none() {
+        panic!("SECURITY ERROR: this fork builds KuKu Remote Private Edition only; enable the private-edition feature");
+    }
+    if env::var_os("CARGO_FEATURE_CLOUD").is_some() {
+        panic!("SECURITY ERROR: Private Edition cannot be built with the cloud feature");
     }
     emit_native_build_version();
     let unlocked = emit_mobile_host_policy_flags();
-    emit_community_build_flag(unlocked);
+    if unlocked {
+        panic!("SECURITY ERROR: unrestricted community mobile hosting is disabled in Private Edition; configure a strong host credential and explicit authorization instead");
+    }
+    emit_community_build_flag(false);
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit"),
         Ok("ios") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit"),
