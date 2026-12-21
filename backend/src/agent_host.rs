@@ -2796,10 +2796,22 @@ impl LocalAgentHostBackend {
     /// Private Android hosting must retain an explicit credential and host-side approval.
     /// A relay endpoint alone is never sufficient authorization.
     pub fn has_private_mobile_host_authorization(&self) -> bool {
-        let credential_configured = self.has_static_pin()
-            || self.effective_dynamic_token_enabled()
-            || self.host_totp_vault.is_enabled();
-        credential_configured && self.manual_approval_enabled.load(Ordering::SeqCst)
+        Self::private_mobile_host_authorization_is_sufficient(
+            self.has_static_pin(),
+            self.effective_dynamic_token_enabled(),
+            self.host_totp_vault.is_enabled(),
+            self.manual_approval_enabled.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn private_mobile_host_authorization_is_sufficient(
+        has_static_pin: bool,
+        dynamic_code_enabled: bool,
+        host_totp_enabled: bool,
+        manual_approval_enabled: bool,
+    ) -> bool {
+        (has_static_pin || dynamic_code_enabled || host_totp_enabled)
+            && manual_approval_enabled
     }
 
     pub fn has_pending_approval(&self) -> bool {
@@ -11211,6 +11223,25 @@ mod tests {
     use kuku_remote::LIVE_H264_PACKET_MAGIC;
 
     use crate::TEST_CLOUD_LEASE_LOCK;
+
+    #[test]
+    fn private_mobile_host_requires_credential_and_manual_approval() {
+        assert!(LocalAgentHostBackend::private_mobile_host_authorization_is_sufficient(
+            false, true, false, true
+        ));
+        assert!(LocalAgentHostBackend::private_mobile_host_authorization_is_sufficient(
+            true, false, false, true
+        ));
+        assert!(LocalAgentHostBackend::private_mobile_host_authorization_is_sufficient(
+            false, false, true, true
+        ));
+        assert!(!LocalAgentHostBackend::private_mobile_host_authorization_is_sufficient(
+            false, false, false, true
+        ));
+        assert!(!LocalAgentHostBackend::private_mobile_host_authorization_is_sufficient(
+            true, false, false, false
+        ));
+    }
 
     fn temp_staging_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
