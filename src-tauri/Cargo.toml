@@ -11,7 +11,7 @@ name = "kuku_remote_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["flavor-full", "cloud"]
+default = ["flavor-full", "private-edition"]
 cloud = ["kuku-remote-backend/cloud", "kuku-remote/cloud"]
 role-controller = ["kuku-remote-backend/role-controller", "kuku-remote-backend/ssh-fallback"]
 role-agent = ["kuku-remote-backend/role-agent"]
@@ -26,7 +26,7 @@ flavor-full = ["role-controller", "role-agent"]
 community-build = ["kuku-remote-backend/community-build"]
 # Private Edition: cloud code must be excluded at compile time.
 # Build with --no-default-features and explicitly select a flavor.
-private-edition = ["community-build"]
+private-edition = ["community-build", "kuku-remote-backend/private-edition", "kuku-remote/private-edition"]
 # 5. Open-source self-compiled mobile build with custom non-com.kukuvm application ID allowing
 #    unauthenticated LAN / self-hosted mobile hosting (forbidden on official builds/bundle IDs).
 community-unrestricted-mobile-host = [
