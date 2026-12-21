@@ -5,7 +5,7 @@ import react from "@vitejs/plugin-react";
 import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 
 const host = process.env.TAURI_DEV_HOST;
-const privateEdition = process.env.KUKU_PRIVATE_EDITION === "1";
+const privateEdition = process.env.KUKU_PRIVATE_EDITION !== "0";
 const rawCloudFlag = privateEdition ? "0" : (process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1");
 const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
 
