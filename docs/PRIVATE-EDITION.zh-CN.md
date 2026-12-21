@@ -35,6 +35,21 @@ cargo build -p kuku-remote-app --target aarch64-linux-android --no-default-featu
 
 iOS / iPadOS 使用 `flavor-controller,private-edition` 并在 macOS/Xcode 环境构建。上游 iOS 能力是控制端和屏幕共享，不应宣称可作为完整远程主机提供桌面被控、终端和文件服务。
 
+### Android 私有被控端（可选）
+
+本分支应用标识为 `com.digdrp.kukuremote`，与上游官方包名隔离。Android 被控端是**显式启用**的独立 Feature，普通桌面构建不会启用：
+
+```bash
+KUKU_ANDROID_TARGET=aarch64-linux-android \
+KUKU_ANDROID_FLAVOR=flavor-agent \
+KUKU_CUSTOM_MOBILE_APP_ID=com.digdrp.kukuremote \
+pnpm run check:private-android-host
+```
+
+该命令只做 Android Rust Feature 编译检查，**目前不会生成或签名 APK**。该 Feature 仅适用于 Android，构建时要求自定义包名与 `src-tauri/tauri.conf.json` 的 identifier 一致，并拒绝官方包名。它不会启用上游“免认证/不受限制”的移动端被控模式。
+
+启用 Android 被控前，至少必须配置一种本地认证因子（强静态 PIN、动态安全码或主机 TOTP），并保持手动审批开启。仅配置 Relay 不能绕过这两项要求。上游移动端反诈确认流程仍然保留。iOS 不启用该被控 Feature，继续保持控制端/屏幕共享能力边界。
+
 ## 二、保留的连接与功能
 
 保留远程桌面、文件传输、终端、剪贴板，以及上游支持的平台原生采集/输入能力。私有网络连接顺序：
