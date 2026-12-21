@@ -17202,6 +17202,7 @@ mod tests {
         assert_eq!((d1, d2, d3, d4, d5, d6, d7), (1_200, 2_400, 4_800, 9_600, 19_200, 30_000, 30_000));
     }
 
+    #[cfg(feature = "cloud")]
     #[test]
     fn open_relay_session_attempt_mints_fresh_dpop_jti_per_retry() {
         let req_body = RelaySessionRequest {
