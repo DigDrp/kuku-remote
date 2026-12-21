@@ -5,7 +5,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-> **Private Edition 分支说明：** 当前 `private-edition` 分支的 Rust 构建不启用 `cloud` Feature，前端也关闭云功能开关。因此官方账号登录、OAuth、云端设备网格、官方中继选择和云端更新路径均不属于该构建。请按[私有版构建说明](./docs/PRIVATE-EDITION.md) 和 [中文验收说明](./docs/PRIVATE-EDITION.zh-CN.md)编译，不要安装上游 `DigDrp/kuku-remote` 的官方安装包。iOS 仍是控制端/屏幕共享能力，不作为完整被控端。
+> **Private Edition 分支说明：** 当前 `private-edition` 分支的 Rust 构建不启用 `cloud` Feature，前端也关闭云功能开关。因此官方账号登录、OAuth、云端设备网格、官方中继选择和云端更新路径均不属于该构建。请按[私有版构建说明](./docs/PRIVATE-EDITION.md) 和 [中文验收说明](./docs/PRIVATE-EDITION.zh-CN.md)编译，不要安装上游 `kukuvm/kuku-remote` 的官方安装包。iOS 仍是控制端/屏幕共享能力，不作为完整被控端。
 
 [English](./README.md) | **简体中文** | [私有自建中继](https://github.com/DigDrp/kuku-relay/tree/private-edition) | [Private Edition 构建说明](./docs/PRIVATE-EDITION.zh-CN.md) | [安全架构](./SECURITY.md)
 
@@ -93,7 +93,7 @@
 
 - 使用设备定位信息（ID、局域网 IP 或主机名）发起连接，必须通过被控端动态安全码/强凭据及主机审批或可信控制端策略；设备 ID 仅用于定位，不代表授权。
 - 支持**局域网发现**、本地保存设备、明确的控制端配对/信任、主机审批，以及管理员手动配置的自建 Relay。私有路径失败时直接报错，不回退官方中继。
-- 自动并发竞速选路：**局域网直连 → 公网 P2P（KRP-UDP）→ 自建中继 → 官方多通道中继**，并以彩色标签显示当前链路。NAT 类型识别、端口步长预测与生日悖论打洞，让 P2P 在大多数路由器、Clash / TUN Fake-IP、Tailscale、EasyTier 环境下依然可用。
+- 私有链路自动竞速：**局域网直连 → 公网 P2P（KRP-UDP）→ 明确配置的自建中继**，并以链路标签显示当前路径。NAT 类型识别、端口步长预测与打洞机制继续保留；所有私有路径失败后直接报错，不回退官方中继。
 - 支持全局或单设备**强制中继**、UDP 被限速网络的纯 TCP / WSS 模式、**固定 P2P 监听端口**（可选 UPnP / NAT-PMP / PCP 自动映射与 DDNS），以及可配置的**网络代理**。
 
 ### 远程桌面舞台
@@ -126,7 +126,7 @@
 
 <p align="center"><img src="./assets/readme/zh/files.png" alt="双栏文件传输" width="900" /></p>
 
-双栏端到端加密文件管理器，分块传输，可在两栏之间直接拖拽。`.apk` 与 `.apks` 分包会先离线解析校验，再推送到安卓手机或 KuKuVM（KuKuVM 静默安装）。
+双栏端到端加密文件管理器，分块传输，可在两栏之间直接拖拽。`.apk` 与 `.apks` 分包会先离线解析校验，并可传输到受支持的 Android 主机；上游 KuKuVM 云端编排不属于私有版。
 
 ### 工具箱与端口映射
 
@@ -164,7 +164,7 @@
 </table>
 
 - **触屏直控**或**鼠标指针**两种模式，三态**虚拟鼠标**与滚动摇杆，放大后单指平移，完整 **PC 键盘**与 Termux 风格双排快捷键栏。
-- 自动 / 横屏 / 竖屏方向，切到其他应用时自动**画中画**；**应用**页可远程启动安卓 / KuKuVM 应用，并固定为桌面快捷方式（电脑 `.lnk` / `.app` / `.desktop`、安卓快捷方式、iOS 小组件）。
+- 自动 / 横屏 / 竖屏方向，切到其他应用时自动**画中画**；**应用**页保留受支持的本地快捷方式能力（电脑 `.lnk` / `.app` / `.desktop`、安卓快捷方式、iOS 小组件）。
 - **安卓三版本**：`controller`（纯主控，CI 经 `aapt2` 校验零敏感权限）、`agent`（免 Root 被控，10 指无障碍手势合成、应用内录音、APK 安装、AMOLED 伪息屏挂机）与 `full`（二合一）。
 
 ---
