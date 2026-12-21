@@ -111,6 +111,11 @@ pub(crate) fn evaluate_mobile_self_account_only(
     if !is_mobile_platform(os_platform) {
         return false;
     }
+    // The private-host opt-in is intentionally Android-only. iOS remains a
+    // controller / screen-sharing platform and never receives this host unlock.
+    if !os_platform.trim().eq_ignore_ascii_case("android") {
+        return true;
+    }
     if !unlocked_flag {
         return true;
     }
@@ -124,8 +129,8 @@ pub fn is_mobile_self_account_only_for_platform(os_platform: &str, data_dir: &Pa
     if !is_mobile_platform(os_platform) {
         return false;
     }
-    let unlocked = cfg!(feature = "community-unrestricted-mobile-host")
-        || option_env!("KUKU_COMMUNITY_MOBILE_HOST_UNLOCKED") == Some("1");
+    let unlocked = cfg!(feature = "private-mobile-host")
+        && option_env!("KUKU_PRIVATE_MOBILE_HOST_UNLOCKED") == Some("1");
     let expected = option_env!("KUKU_EXPECTED_CUSTOM_MOBILE_APP_ID").unwrap_or("");
     let runtime_pkg = detect_runtime_mobile_app_id(data_dir);
     evaluate_mobile_self_account_only(os_platform, unlocked, expected, runtime_pkg.as_deref())
