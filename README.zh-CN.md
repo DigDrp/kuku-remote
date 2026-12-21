@@ -1,17 +1,17 @@
 # KuKu 远程 (`kuku-remote`) — 开源端到端加密的全平台低延迟远控
 
-[![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
-[![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
+[![Private Edition CI](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml/badge.svg?branch=private-edition)](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml?query=branch%3Aprivate-edition)
+[![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases)
 [![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-> **Private Edition 分支说明：** 当前 `private-edition` 分支的 Rust 构建不启用 `cloud` Feature，前端也关闭云功能开关。因此官方账号登录、OAuth、云端设备网格、官方中继选择和云端更新路径均不属于该构建。请按[私有版构建说明](./docs/PRIVATE-EDITION.md) 和 [中文验收说明](./docs/PRIVATE-EDITION.zh-CN.md)编译，不要安装上游 `kukuvm/kuku-remote` 的官方安装包。iOS 仍是控制端/屏幕共享能力，不作为完整被控端。
+> **Private Edition 分支说明：** 当前 `private-edition` 分支的 Rust 构建不启用 `cloud` Feature，前端也关闭云功能开关。因此官方账号登录、OAuth、云端设备网格、官方中继选择和云端更新路径均不属于该构建。请按[私有版构建说明](./docs/PRIVATE-EDITION.md) 和 [中文验收说明](./docs/PRIVATE-EDITION.zh-CN.md)编译，不要安装上游 `DigDrp/kuku-remote` 的官方安装包。iOS 仍是控制端/屏幕共享能力，不作为完整被控端。
 
-[English](./README.md) | **简体中文** | [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
+[English](./README.md) | **简体中文** | [私有自建中继](https://github.com/DigDrp/kuku-relay/tree/private-edition) | [Private Edition 构建说明](./docs/PRIVATE-EDITION.zh-CN.md) | [安全架构](./SECURITY.md)
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
-> **为什么开源客户端？** 远控软件需要录屏、无障碍触控、系统服务与终端等最高级别权限，“敢不敢装”取决于透明度。我们将**全平台客户端**、底层协议库与 **[`kuku-relay` 中继服务端](https://github.com/kukuvm/kuku-relay)** 完整开源，私有版必须从当前分支构建；在本 Fork 发布经过验证的安装包前，请按私有版构建说明从源码编译。
+> **为什么开源客户端？** 远控软件需要录屏、无障碍触控、系统服务与终端等最高级别权限，“敢不敢装”取决于透明度。我们将**全平台客户端**、底层协议库与 **[`kuku-relay` 中继服务端](https://github.com/DigDrp/kuku-relay)** 完整开源，私有版必须从当前分支构建；在本 Fork 发布经过验证的安装包前，请按私有版构建说明从源码编译。
 
 <p align="center">
   <img src="./assets/readme/zh/home.png" alt="KuKu 远程桌面端首页（全景工作台）" width="900" />
@@ -44,7 +44,7 @@
 | **KuKu 远程 Lite**（纯 CPU `cpui`，无 WebView） | Windows 7 SP1–11、macOS 11+、Linux glibc ≥ 2.28（统信 UOS 20、麒麟 V10 SP1、Debian 10+、Ubuntu 20.04+） | ✅ | ✅ | 老旧或受限电脑，无 WebView2 / WebKitGTK，资源占用极小 |
 | **Android**（`full` / `controller` / `agent`） | Android 10+ arm64 | ✅ | ✅ | 手机控电脑，或免 Root 让手机被控（10 指不断触） |
 | **iOS / iPadOS** | iOS 14+ | ✅ | 仅屏幕共享 | iPhone / iPad 主控，支持妙控键盘、分屏与桌面小组件 |
-| **网页版主控** | 现代浏览器（[web-remote.kukuvm.com](https://web-remote.kukuvm.com)） | ✅ | — | 借用或受管电脑上零安装使用 |
+| **托管网页版主控** | Private Edition 不包含 | — | — | 依赖上游托管服务，不纳入私有部署范围 |
 | **`kuku-remote-agent` + `kuku` 命令行** | 无桌面 Linux x86_64 / aarch64、macOS | 通过 CLI | ✅（终端 / 文件 / MCP） | 服务器、脚本与 AI Agent |
 | **HarmonyOS NEXT**（预览） | `src-ohos/` + `ohos/` | ✅ | 屏幕共享 | 需自行编译，暂未提供发布包 |
 
@@ -259,7 +259,7 @@ Private Edition 安装包必须从本分支构建。在本 Fork 发布经过验�
 使用 GitHub 官方 CLI 校验安装包确由本仓库源码编译生成：
 
 ```bash
-gh attestation verify <下载的安装包路径> --repo kukuvm/kuku-remote
+gh attestation verify <下载的安装包路径> --repo DigDrp/kuku-remote
 ```
 
 ---
@@ -326,11 +326,11 @@ cargo build --release -p kuku-remote-agent
 
 ## Star History
 
-<a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
+<a href="https://www.star-history.com/?repos=DigDrp%2Fkuku-remote&type=date&legend=bottom-right">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=DigDrp/kuku-remote&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=DigDrp/kuku-remote&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=DigDrp/kuku-remote&type=date&legend=bottom-right" />
  </picture>
 </a>
 
