@@ -4919,7 +4919,7 @@ pub(crate) fn resolve_ota_artifact_safe_name(
     }
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(any(test, feature = "cloud"))]
 pub(crate) fn is_native_full_installer_artifact_for_os(
     file_name: &str,
     download_url: &str,
