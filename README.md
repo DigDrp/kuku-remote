@@ -1,6 +1,5 @@
 # KuKu Remote (`kuku-remote`)
 
-[![CI](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml)
 [![Private Edition CI](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml/badge.svg?branch=private-edition)](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml?query=branch%3Aprivate-edition)
 [![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
@@ -84,8 +83,8 @@ Private Edition packages must be built from this `private-edition` branch. Until
 
 - **Six top-level views**: Home · Devices · Remote Connect · File Transfer · Screen Wall · Toolbox.
 - **Bento Workbench** (or **Classic Compact**) home: device card with OS, resolution, refresh rate and route; live **display snapshots**; a 2×4 **Quick Tools** grid (Reboot, Shut Down, Lock Screen, Terminal, Record, Screenshot, Send / Receive File); live **CPU / RAM / disk / network** telemetry; and your **favorite devices**.
-- **Device manager**: search by name, remark or IP; **remarks**, **favorites ★**, **custom groups**, "offline · 3 h ago" timestamps, and distinct markers for Windows, macOS, Linux, Android, iOS/iPadOS, HarmonyOS, KuKuVM and browser (Chrome / Safari / Firefox / Edge) devices. Remarks, favorites and preferences roam across your devices in real time.
-- **Virtual Devices (KuKuVM)**: Android VMs from [KuKuVM](https://kukuvm.com) appear next to physical devices, can be booted remotely and get silent APK installs.
+- **Device manager**: search by name, remark or IP; **remarks**, **favorites ★**, **custom groups** and online/offline timestamps for supported local and explicitly paired devices. Device notes and preferences are stored locally; no account-based cloud sync is used.
+- **Not included**: upstream managed KuKuVM virtual-device orchestration and cloud-based device sync are excluded from this Private Edition.
 
 ### Connect anywhere
 
@@ -208,10 +207,10 @@ Light / Dark / System appearance, accent palettes with a custom color picker, fi
   </tr>
 </table>
 
-- **Remote**: account devices split into **Online** and **Offline** groups with one-click **Connect**, plus LAN, private-cloud and direct-address connections.
+- **Remote**: locally saved and explicitly paired devices split into **Online** and **Offline** groups with one-click **Connect**, plus LAN, P2P and self-hosted Relay connections.
 - **Viewer**: Fit / 1:1, monitor switching, 30 / 60 fps, quality presets chosen automatically by route (Original on LAN, Ultra on P2P, Balanced on relay) and switchable from the toolbar, clipboard sync, Ctrl+Alt+Del, and **edge-to-edge fullscreen** whose toolbar appears at the top edge and hides when you move away (or pin it).
 - **Host**: start / pause hosting, device ID and dynamic code, approval prompts, trusted controllers and MCP switches — the host still serves the terminal, files and MCP to full clients.
-- **Account / Relay / Service**: password or QR login, self-hosted relays with encrypted share codes, private cloud, network proxy, LAN-only / relay-only modes, background service, launch at login, smart updates and diagnostics. Closing the window quits cleanly; tray mode is optional.
+- **Private Network / Service**: self-hosted relays with encrypted share codes, network proxy, LAN-only / relay-only modes, background service, launch at login, local diagnostics and administrator-initiated upgrades. Account login, OAuth and cloud sync are not included.
 - **Deliberately not in Lite**: Bento workbench, screen wall, GUI file-transfer and terminal workbench, hot UI updates and mobile builds — use the full client for those.
 
 ---
@@ -266,7 +265,7 @@ gh attestation verify <downloaded-file> --repo DigDrp/kuku-remote
 
 ## Updates
 
-Official desktop builds update on three tracks: **UI bundles** in under a second (with an anti-brick boot watchdog), silent **core patches**, and full installers — all signed with Ed25519 and gated by an IPC ABI check. Builds from source set `KUKU_IS_COMMUNITY_BUILD=1`, which disables split OTA so official updates never overwrite your changes; mobile builds from source get a `.oss` bundle-id suffix.
+Private Edition has no background OTA checks, official updater, or cloud-delivered UI/core patches. Upgrades are initiated by the administrator using a package built and verified from this fork.
 
 ---
 
@@ -294,13 +293,13 @@ Official desktop builds update on three tracks: **UI bundles** in under a second
 
 | Repository | Purpose |
 |---|---|
-| [`DigDrp/kuku-relay`](https://github.com/DigDrp/kuku-relay/tree/private-edition) | Self-hosted and community relay node |
+| [`DigDrp/kuku-relay`](https://github.com/DigDrp/kuku-relay/tree/private-edition) | Private self-hosted Relay node |
 | [`kukuvm/kuku-gfx`](https://github.com/kukuvm/kuku-gfx) | Zero-allocation lossless screen tile codec, 4-phase dirty diff & SIMD/WASM microkernel |
 | [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` wire codecs and mesh DTOs |
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Multi-touch, keymap, macro and input domain models |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Pure-Rust APK / APKS / AXML / ARSC inspector |
 
-> **Scope**: all KuKu Remote clients (full, Lite, web, mobile), `kuku-remote-agent`, the CLI, the protocol/APK libraries and `kuku-relay` are open source. The managed KuKu Cloud control plane and the macOS [KuKuVM](https://kukuvm.com) engine are closed source.
+> **Private Edition scope**: desktop clients, supported Android roles, iOS controller/screen sharing, the headless agent, CLI, protocol/APK libraries and the self-hosted Relay are built from source. Managed web control, KuKu Cloud, OAuth and KuKuVM orchestration are not part of this private deployment.
 
 ---
 
@@ -310,7 +309,8 @@ See **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** for prerequisites and the full, L
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm tauri dev                          # full client
+pnpm run build:private-ui             # private frontend bundle
+pnpm run tauri:build:private            # private desktop app
 cargo run -p kuku-remote-lite           # KuKu Remote Lite
 cargo build --release -p kuku-remote-agent
 ```
