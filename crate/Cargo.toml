@@ -7,7 +7,8 @@ authors.workspace = true
 description = "Cross-platform KRP v1 transport, LAN discovery, RemotePhoneVmControl adapter, and 5-OS shortcut builder"
 
 [features]
-default = ["cloud", "piv"]
+default = ["piv", "private-edition"]
+private-edition = []
 cloud = []
 piv = []
 piv-mock = ["piv"]
