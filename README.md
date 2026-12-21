@@ -1,9 +1,11 @@
 # KuKu Remote (`kuku-remote`)
 
-[![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
-[![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
+[![CI](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml)
+[![Private Edition CI](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml/badge.svg?branch=private-edition)](https://github.com/DigDrp/kuku-remote/actions/workflows/ci.yml?query=branch%3Aprivate-edition)
+[![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
+
+> **Private Edition branch:** This `private-edition` branch is built without the Rust `cloud` feature and with the frontend cloud flag disabled. Official account sign-in, OAuth, cloud device mesh, official relay selection and cloud update paths are not available in this build. Use the private build command in [Private Edition documentation](./docs/PRIVATE-EDITION.md); do not install binaries from upstream `kukuvm/kuku-remote`. iOS remains a controller/screen-sharing platform as in upstream; it is not a full host.
 
 **English** | [简体中文](./README.zh-CN.md) | [Website](https://remote.kukuvm.com) | [China Mirror](https://yc.kukuvm.com) | [Web Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Security](./SECURITY.md)
 
@@ -89,9 +91,9 @@ Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-rem
 
 <p align="center"><img src="./assets/readme/en/remote-connect.png" alt="Remote Connect" width="900" /></p>
 
-- Connect with a **9-digit device ID**, LAN IP or hostname plus a **5-minute dynamic security code** or a **custom password** — or simply sign in: devices on the same account trust each other without prompts.
-- **LAN discovery**, **favorites**, **QR-code login** (trusted or temporary device that signs out when idle), OAuth sign-in and **Private Cloud (zero login)** with your own relay.
-- Routes are raced automatically: **LAN direct → WAN P2P (KRP-UDP) → your self-hosted relay → official multi-lane relay**, with a color chip showing which one you are on. NAT type detection, port-stride prediction and birthday-paradox hole punching keep P2P working behind most routers, Clash/TUN fake-IP, Tailscale and EasyTier.
+- In Private Edition, connect using a device locator (ID, LAN IP or hostname) together with the host's dynamic security code or configured credential and the host's approval/trust policy. A device ID alone is never authorization; account sign-in is not part of this build.
+- **LAN discovery**, local saved devices, explicit controller pairing/trust, host approval, and manually configured self-hosted Relay endpoints are the private connection model.
+- Private routes are **LAN direct → WAN P2P (KRP-UDP) → explicitly configured self-hosted Relay**. If all private routes fail, the connection fails closed; this branch must not fall back to official relays or KuKu Cloud.
 - Per-device or global **Force Relay**, a TCP/WSS-only mode for networks that throttle UDP, a **pinned P2P listen port** with optional UPnP / NAT-PMP / PCP mapping and DDNS, and a configurable **network proxy**.
 
 ### Remote desktop stage
@@ -220,25 +222,25 @@ Light / Dark / System appearance, accent palettes with a custom color picker, fi
   <img src="./assets/krp-architecture.svg" alt="KuKu Remote 3-tier transport and E2EE architecture" width="880" />
 </p>
 
-1. **Tier 0 — LAN / WAN P2P (`KRP-UDP`)**: Happy-Eyeballs racing, UPnP / PCP / NAT-PMP, XOR FEC with NACK/TLP tail recovery; typical LAN latency 3–15 ms.
-2. **Tier 1 — Your own relay, free and unrestricted**: deploy [`kuku-relay`](https://github.com/kukuvm/kuku-relay) on a VPS, router or NAS with one command (systemd / Docker / compose; the in-app wizard generates the commands). Up to 16 striped lanes plus KRP-UDP forwarding and built-in STUN for zero-login P2P.
-3. **Tier 2 — Official cloud mesh**: sign in to connect across NATs with multi-lane relays.
+1. **Tier 0 — LAN direct**: discover trusted peers on the local network and attempt direct connections.
+2. **Tier 1 — WAN P2P (`KRP-UDP`)**: use direct NAT traversal and the existing end-to-end encrypted session handshake.
+3. **Tier 2 — Explicit self-hosted Relay**: use only Relay endpoints configured by the administrator.
 
-Relays are shared with **encrypted share codes** (`kuku-relay://enc1/…`) and can optionally sync across your devices (end-to-end encrypted or metadata-only). If your own relay is unreachable, KuKu Remote **asks before** falling back to official relays.
+There is no official-cloud tier or official-relay fallback in this branch. When the configured private paths are unavailable, the client reports a connection failure rather than silently leaving the private network.
 
 ---
 
 ## Security model
 
 - **Mandatory end-to-end encryption** on every route: `X25519` key exchange, `HKDF-SHA256`, `ChaCha20-Poly1305`, with `Ed25519` host identity pinning. Relays only see ciphertext; a changed host key requires explicit re-trust.
-- **Fail-closed hosting**: a host refuses to listen without an account binding or a strong credential; unencrypted sessions get no input, files, clipboard or terminal.
+- **Fail-closed hosting**: the host requires its configured strong credential and authorization policy; unencrypted sessions get no input, files, clipboard or terminal. Device IDs are locators, not authorization.
 - **Transparent builds**: installers are built from this repository with signed provenance; pinned signing identities keep OS permissions across updates. Details and fingerprints: [`SECURITY.md`](./SECURITY.md).
 
 ---
 
 ## Download & verify
 
-Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** (mainland China mirror: **[yc.kukuvm.com](https://yc.kukuvm.com)**).
+Private Edition release packages must be built from this branch. Until a verified release is published here, use the source-build instructions in [Private Edition documentation](./docs/PRIVATE-EDITION.md). Do not download or install the upstream official packages.
 
 | Platform | Asset | Notes |
 |---|---|---|
