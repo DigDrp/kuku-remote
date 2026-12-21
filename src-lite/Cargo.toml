@@ -11,7 +11,8 @@ name = "kuku-remote-lite"
 path = "src/main.rs"
 
 [features]
-default = ["h264-decode", "cloud"]
+default = ["h264-decode", "private-edition"]
+private-edition = ["community-build", "kuku-remote-backend/private-edition", "kuku-remote/private-edition"]
 cloud = ["kuku-remote-backend/cloud", "kuku-remote/cloud", "dep:qrcode"]
 h264-decode = ["dep:openh264"]
 community-build = ["kuku-remote-backend/community-build"]
