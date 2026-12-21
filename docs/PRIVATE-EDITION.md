@@ -5,15 +5,17 @@ official account services, or official relay infrastructure.
 
 ## Current build boundary
 
-The Rust app exposes a `private-edition` Cargo feature. It is intentionally incompatible
-with the `cloud` feature. Always disable default features and select the app role explicitly.
+This branch defaults the core crate, shared backend and Tauri app to `private-edition`.
+The feature is intentionally incompatible with `cloud`; enabling Cloud at any layer is a
+compile-time error. For reproducible release builds, disable Cargo defaults and select the
+role plus `private-edition` explicitly.
 
 Desktop full client:
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm run build:private-ui
-pnpm exec tauri build --no-default-features --features flavor-full,private-edition
+pnpm run tauri:build:private
 ```
 
 Android role builds (use the matching Android target and SDK/NDK setup):
