@@ -13514,11 +13514,27 @@ mod tests {
             "org.example.custom",
             Some("org.example.custom.full"),
         ));
-        assert!(!evaluate_mobile_self_account_only(
+        // iOS stays controller / screen-sharing only: the Android private-host
+        // package override must never unlock iOS hosting.
+        assert!(evaluate_mobile_self_account_only(
             "ios",
             true,
-            "org.example.custom",
-            Some("org.example.custom"),
+            "com.digdrp.kukuremote",
+            Some("com.digdrp.kukuremote"),
+        ));
+        // The configured Android Private Edition package is accepted only on Android.
+        assert!(!evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.digdrp.kukuremote",
+            Some("com.digdrp.kukuremote"),
+        ));
+        // Similar-looking package IDs do not satisfy the exact package-prefix binding.
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.digdrp.kukuremote",
+            Some("com.digdrp.kukuremote.clone"),
         ));
         assert_eq!(
             expected_official_mobile_app_id("android", kuku_proto::AndroidApkFlavor::Full),
