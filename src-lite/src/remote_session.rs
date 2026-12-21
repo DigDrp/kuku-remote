@@ -9,13 +9,11 @@ use kuku_proto::{
     InputAckStatus, RemoteTargetSummary, SelfHostedRelayNode, StreamQualityPreset,
     TransportPathKind, VideoFrameAck, VideoFrameCodec,
 };
-#[cfg(any(feature = "cloud", test))]
 use kuku_proto::MeshNodeSummary;
 #[cfg(feature = "cloud")]
 use kuku_remote::{CloudClient, smart_connect_mesh_node_with_options};
-#[cfg(all(not(feature = "cloud"), test))]
+#[cfg(not(feature = "cloud"))]
 use kuku_remote::smart_connect_local_peer;
-#[cfg(any(feature = "cloud", test))]
 use kuku_remote::SELF_HOSTED_FALLBACK_CONSENT_PREFIX;
 use kuku_remote::{KrpRemoteClient, smart_connect_self_hosted_peer_with_mode};
 use kuku_remote_backend::RemoteAppState;
@@ -323,7 +321,6 @@ pub async fn connect_direct(
     Ok(session)
 }
 
-#[cfg(any(feature = "cloud", test))]
 fn is_peer_connect_auth_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("invalid_pin_or_token")
@@ -337,7 +334,6 @@ fn is_peer_connect_auth_error(err: &str) -> bool {
         || lower.contains("不能远程连接本机自身")
 }
 
-#[cfg(any(feature = "cloud", test))]
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_mesh_node(
     node: MeshNodeSummary,
