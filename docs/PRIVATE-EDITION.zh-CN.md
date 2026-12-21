@@ -4,12 +4,9 @@
 
 ## 一、构建约束
 
-私有版必须同时满足：
+本分支中核心 crate、Backend、Tauri App 和 Lite 均默认启用 `private-edition`，Vite 也固定关闭 Cloud。启用 `cloud` Feature 会在 Rust 编译阶段失败。
 
-- Rust 编译使用 `--no-default-features`，显式选择客户端角色和 `private-edition`。
-- 前端构建设置 `KUKU_PRIVATE_EDITION=1`，由 Vite 将 `__KUKU_CLOUD_ENABLED__` 固定为 `false`。
-- `src-tauri/build.rs` 会拒绝同时启用 `private-edition` 与 `cloud`。
-- 不要使用上游官方安装包，也不要使用旧版默认开启 Cloud 的构建命令。
+为保证发布构建可复现，仍建议显式使用 `--no-default-features`，选择目标角色并附加 `private-edition`。不要使用上游官方安装包，也不要使用旧版默认开启 Cloud 的构建命令。
 
 桌面完整版：
 
