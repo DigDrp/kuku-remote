@@ -2,12 +2,10 @@
 
 use std::sync::Arc;
 
-#[cfg(feature = "cloud")]
 use cpui::Color;
 use cpui::{IconName, Place, Rect, Side, Sizing, Ui};
-#[cfg(feature = "cloud")]
-use kuku_proto::MeshNodeSummary;
-use kuku_proto::{NavActionCode, StreamQualityPreset, TransportPathKind};
+
+use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset, TransportPathKind};
 #[cfg(feature = "cloud")]
 use kuku_remote::DiscoveredPeer;
 use kuku_remote::{DirectNetwork, SavedHostBookmark};
@@ -17,7 +15,8 @@ use crate::remote_session::{
     self, ALL_REMOTE_KEYS, CodecPref, REMOTE_SCREEN_TAG, ScaleMode,
 };
 #[cfg(feature = "cloud")]
-use crate::state::{DeviceFilter, Lang};
+use crate::state::DeviceFilter;
+use crate::state::Lang;
 use crate::state::{short_id, ConnectMode, LiteAppState, LiteMsg, Tab};
 
 pub(crate) const HUD_FPS_OPTIONS: [(u32, &str); 3] =
