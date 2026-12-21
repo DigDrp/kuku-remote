@@ -11,6 +11,9 @@
 //!   L3 keymap projection, `kuku_apk` for zero-external-binary `.apk`/`.apks` parsing, and
 //!   `kuku_remote` for KRP v1 multi-host mesh streaming & native desktop shortcuts.
 
+#[cfg(all(feature = "private-edition", feature = "cloud"))]
+compile_error!("Private Edition backend cannot be compiled with the cloud feature.");
+
 #[cfg(feature = "role-agent")]
 pub mod agent_host;
 #[cfg(feature = "cloud")]
