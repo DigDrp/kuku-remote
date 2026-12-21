@@ -166,6 +166,7 @@ jobs:
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,cloud,community-build -- -D warnings
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-controller,community-build -- -D warnings
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
+          cargo check -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-full,private-edition --locked
 
   macos-check:
     name: macOS Apple Silicon & Intel x64 Clippy (-D warnings)
@@ -184,7 +185,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
       - uses: pnpm/action-setup@v4
         with:
@@ -199,6 +200,8 @@ jobs:
           pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
+          cargo check -p kuku-remote-app --target aarch64-apple-darwin --no-default-features --features flavor-full,private-edition --locked
+          cargo check -p kuku-remote-app --target aarch64-apple-ios --no-default-features --features flavor-controller,private-edition --locked
       - name: macOS 11.0 Big Sur Compatibility Gate (kuku-remote-lite)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -238,6 +241,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
           cargo clippy -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app -p kuku-remote-lite --all-targets -- -D warnings
+          cargo check -p kuku-remote-app --no-default-features --features flavor-full,private-edition --locked
 
   linux-lite-glibc228:
     name: Linux Lite glibc 2.28 Compatibility Gate (x64 & ARM64)
