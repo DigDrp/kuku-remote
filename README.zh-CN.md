@@ -240,35 +240,11 @@
 
 ## 下载与验真
 
-Private Edition 安装包必须从本分支构建。在本 Fork 发布经过验证的安装包之前，请使用[私有版构建说明](./docs/PRIVATE-EDITION.md)从源码编译。不要下载或安装上游官方安装包。
-
-| 平台 | 安装包 | 说明 |
-|---|---|---|
-| Windows 10/11 x64 | `KuKu-Remote-windows-x64-setup.exe` / `KuKu-Remote-windows-x64.msi` | 完整版，含登录前服务与 UAC 安全桌面支持 |
-| macOS 12.3+（Apple 芯片 / Intel） | `KuKu-Remote-<ver>-arm64.dmg` / `KuKu-Remote-<ver>-x64.dmg` | 拖入“应用程序”即可安装；固定签名，升级不丢录屏与辅助功能权限 |
-| Linux x64 | `KuKu-Remote-linux-x86_64.AppImage` / `KuKu-Remote-linux-amd64.deb` | 主控 + 被控（X11 / Wayland） |
-| Linux ARM64 | `KuKu-Remote-linux-aarch64.AppImage` / `KuKu-Remote-linux-arm64.deb` | 主控 + 被控 |
-| **Lite** —— Windows 7 SP1+ x64 | `KuKu-Remote-Lite-windows-x64.exe` | 单文件，无需 WebView2 |
-| **Lite** —— macOS 11+ | `KuKu-Remote-Lite-<ver>-arm64.dmg` / `KuKu-Remote-Lite-<ver>-x64.dmg`（另有 `.tar.gz`） | Apple 芯片 / Intel |
-| **Lite** —— Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb`（另有 `.tar.gz`） | glibc ≥ 2.28，支持统信 UOS 20 / 麒麟 V10 SP1 |
-| 无桌面守护端 | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | 单文件免安装，提供终端、文件与 MCP |
-| 命令行 | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` 与 `kuku mcp stdio` |
-| Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md) |
-| iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | 未签名，适用于自签工具安装 |
-
-使用 GitHub 官方 CLI 校验安装包确由本仓库源码编译生成：
-
-```bash
-gh attestation verify <下载的安装包路径> --repo DigDrp/kuku-remote
-```
-
----
+Private Edition 不使用上游安装包或 Release。请按[私有版构建说明](./docs/PRIVATE-EDITION.md)与[中文验收说明](./docs/PRIVATE-EDITION.zh-CN.md)从当前分支编译。GitHub Actions 已配置多平台编译检查；签名安装包和 APK/IPA 组装仍需单独发布验收。
 
 ## 版本更新
 
 Private Edition 不执行后台 OTA 检查，不使用官方更新服务，也不拉取云端界面/核心补丁。升级由管理员从本 Fork 构建并验证安装包后手动执行。
-
----
 
 ## 仓库结构
 
