@@ -5,11 +5,11 @@
 [![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-remote)](https://github.com/DigDrp/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-> **Private Edition branch:** This `private-edition` branch is built without the Rust `cloud` feature and with the frontend cloud flag disabled. Official account sign-in, OAuth, cloud device mesh, official relay selection and cloud update paths are not available in this build. Use the private build command in [Private Edition documentation](./docs/PRIVATE-EDITION.md); do not install binaries from upstream `kukuvm/kuku-remote`. iOS remains a controller/screen-sharing platform as in upstream; it is not a full host.
+> **Private Edition branch:** This `private-edition` branch is built without the Rust `cloud` feature and with the frontend cloud flag disabled. Official account sign-in, OAuth, cloud device mesh, official relay selection and cloud update paths are not available in this build. Use the private build command in [Private Edition documentation](./docs/PRIVATE-EDITION.md); do not install binaries from upstream `DigDrp/kuku-remote`. iOS remains a controller/screen-sharing platform as in upstream; it is not a full host.
 
-**English** | [简体中文](./README.zh-CN.md) | [Website](https://remote.kukuvm.com) | [China Mirror](https://yc.kukuvm.com) | [Web Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Security](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) | [Private Relay (`kuku-relay`)](https://github.com/DigDrp/kuku-relay/tree/private-edition) | [Private Edition Guide](./docs/PRIVATE-EDITION.md) | [Security](./SECURITY.md)
 
-**KuKu Remote** is an open-source, end-to-end encrypted remote desktop for **Windows, macOS, Linux, Android, iOS/iPadOS and the browser**, written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.28 Linux) in the fleet.
+**KuKu Remote Private Edition** is an end-to-end encrypted remote desktop for **Windows, macOS, Linux and Android** (iOS/iPadOS is a controller with screen sharing only), written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.28 Linux) in the fleet.
 
 Private Edition packages must be built from this `private-edition` branch. Until this fork publishes verified release artifacts, use the source-build instructions in [Private Edition documentation](./docs/PRIVATE-EDITION.md); do not use upstream installers.
 
@@ -44,7 +44,7 @@ Private Edition packages must be built from this `private-edition` branch. Until
 | **KuKu Remote Lite** (pure-CPU `cpui`, no WebView) | Windows 7 SP1–11, macOS 11+, Linux glibc ≥ 2.28 (UOS 20, Kylin V10 SP1, Debian 10+, Ubuntu 20.04+) | ✅ | ✅ | Old or locked-down machines, no WebView2/WebKitGTK, minimal footprint |
 | **Android** (`full` / `controller` / `agent`) | Android 10+ arm64 | ✅ | ✅ | Phone-to-PC control, or rootless phone hosting with 10-finger touch |
 | **iOS / iPadOS** | iOS 14+ | ✅ | Screen share only | iPhone/iPad controller with Magic Keyboard, Split View & widgets |
-| **Web Controller** | Any modern browser ([web-remote.kukuvm.com](https://web-remote.kukuvm.com)) | ✅ | — | Zero install on a borrowed or managed computer |
+| **Managed Web Controller** | Not included in Private Edition | — | — | Uses upstream managed services; excluded from private deployments |
 | **`kuku-remote-agent` + `kuku` CLI** | Headless Linux x86_64/aarch64, macOS | via CLI | ✅ (terminal / files / MCP) | Servers without a desktop, scripts and AI agents |
 | **HarmonyOS NEXT** *(preview)* | `src-ohos/` + `ohos/` | ✅ | Screen share | Build from source; no release package yet |
 
@@ -259,7 +259,7 @@ Private Edition release packages must be built from this branch. Until a verifie
 Verify that a file was built from this repository:
 
 ```bash
-gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote
+gh attestation verify <downloaded-file> --repo DigDrp/kuku-remote
 ```
 
 ---
@@ -294,7 +294,7 @@ Official desktop builds update on three tracks: **UI bundles** in under a second
 
 | Repository | Purpose |
 |---|---|
-| [`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay) | Self-hosted and community relay node |
+| [`DigDrp/kuku-relay`](https://github.com/DigDrp/kuku-relay/tree/private-edition) | Self-hosted and community relay node |
 | [`kukuvm/kuku-gfx`](https://github.com/kukuvm/kuku-gfx) | Zero-allocation lossless screen tile codec, 4-phase dirty diff & SIMD/WASM microkernel |
 | [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` wire codecs and mesh DTOs |
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Multi-touch, keymap, macro and input domain models |
@@ -325,11 +325,11 @@ Thanks to **[LINUX DO](https://linux.do/)** and to everyone who contributes code
 
 ## Star History
 
-<a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
+<a href="https://www.star-history.com/?repos=DigDrp%2Fkuku-remote&type=date&legend=bottom-right">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=DigDrp/kuku-remote&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=DigDrp/kuku-remote&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=DigDrp/kuku-remote&type=date&legend=bottom-right" />
  </picture>
 </a>
 
