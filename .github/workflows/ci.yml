@@ -89,6 +89,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm run i18n:check
+          pnpm run test:private-cloud
           pnpm run build
           pnpm run build:web
           pnpm run build:private-ui
